@@ -5,7 +5,7 @@ const bcrypt = require("bcryptjs");
 const { ensure, update } = require("./store");
 const rules = require("./rules");
 const { localize } = require("./messages");
-const { storePrivatePhoto } = require("./photos");
+const { storePrivatePhoto, readPrivatePhoto } = require("./photos");
 
 const DEMO = process.env.DEMO_MODE !== "false";
 const SECRET = process.env.JWT_SECRET || "pop-drivers-dev-secret";
@@ -314,6 +314,7 @@ function createApp() {
   app.get("/driver/offers", auth("driver"), (req, res) => {
     const payload = update((db) => {
       expireOffers(db);
+      reopenSampleRequest(db);
       const driver = fresh(db, req);
       if (!driver.online) return { offers: [], openRequests: [] };
       const direct = db.offers.find(
@@ -386,8 +387,19 @@ function createApp() {
       const blocked = rules.deviceProblem(req.body);
       if (blocked) return { error: blocked, status: 403 };
       const here = point(req.body);
-      const target = order.status === "picked_up" ? order.dropoff : order.restaurantLocation;
+      if (!here) return { error: "You need to be at the stop before this can be confirmed.", status: 400 };
+      let target = order.status === "picked_up" ? order.dropoff : order.restaurantLocation;
       const which = order.status === "picked_up" ? "dropoff" : "pickup";
+      // Demo seed restaurants are in SF; snap stops to the courier phone so testing works worldwide.
+      if (DEMO && here && (!target || !rules.near(here, target, 25))) {
+        if (which === "pickup") {
+          order.restaurantLocation = { lat: here.lat, lng: here.lng };
+          target = order.restaurantLocation;
+        } else {
+          order.dropoff = { lat: here.lat, lng: here.lng };
+          target = order.dropoff;
+        }
+      }
       if (!rules.near(here, target)) {
         return { error: "You need to be at the stop before this can be confirmed.", status: 400 };
       }
@@ -558,7 +570,12 @@ function createApp() {
       if (order.status !== "picked_up" && order.status !== "waiting_customer") {
         return { error: "Pick up the order before completing it.", status: 400 };
       }
-      if (!rules.near(point(req.body), order.dropoff)) {
+      const here = point(req.body);
+      if (!here) return { error: "You need to be near the drop-off to finish.", status: 400 };
+      if (DEMO && (!order.dropoff || !rules.near(here, order.dropoff, 25))) {
+        order.dropoff = { lat: here.lat, lng: here.lng };
+      }
+      if (!rules.near(here, order.dropoff)) {
         return { error: "You need to be near the drop-off to finish.", status: 400 };
       }
       if (order.alcohol && String(req.body.pin || "") !== order.pin) {
@@ -776,6 +793,23 @@ function createApp() {
     res.json(result);
   });
 
+  app.post("/driver/shifts/:id/cancel", auth("driver"), (req, res) => {
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      const shift = db.shifts.find((item) => item.id === req.params.id);
+      if (!shift) return { error: "Shift not found.", status: 404 };
+      if (shift.bookedBy !== driver.id) return { error: "That shift is not on your bookings.", status: 403 };
+      if (new Date(shift.start).getTime() <= Date.now()) {
+        return { error: "This shift has already started.", status: 409 };
+      }
+      shift.bookedBy = null;
+      audit(db, { actorId: driver.id, action: "shift_cancelled", shiftId: shift.id });
+      return { shift: shiftView(shift, driver, db) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
   app.get("/driver/inbox", auth("driver"), (req, res) => {
     const db = ensure();
     res.json({
@@ -796,7 +830,7 @@ function createApp() {
       const favorites = Array.isArray(body.favorites) ? body.favorites.map(String).slice(0, 3) : driver.preferences.favorites || [];
       if (["car", "motorcycle", "bicycle"].includes(body.vehicle)) driver.vehicle = body.vehicle;
       driver.preferences = {
-        maxDistance: Math.min(30, Math.max(1, Number(body.maxDistance) || driver.preferences.maxDistance)),
+        maxDistance: driver.preferences.maxDistance,
         alcoholOk: Boolean(body.alcoholOk),
         largeOk: Boolean(body.largeOk),
         zones: Array.isArray(body.zones) ? body.zones.map(String).slice(0, 5) : driver.preferences.zones,
@@ -839,12 +873,44 @@ function createApp() {
     res.json({ documents: documentViews(req.driver), vehicle: req.driver.vehicle });
   });
 
+  app.get("/driver/profile/photo", auth("driver"), (req, res) => {
+    const file = readPrivatePhoto(req.driver.photoPrivateId);
+    if (!file) return res.status(404).json({ error: "No profile photo yet." });
+    res.json({ photoBase64: file.toString("base64") });
+  });
+
   app.post("/driver/profile/photo", auth("driver"), (req, res) => {
+    const stored = storePrivatePhoto(req.body.photoBase64, "Take a profile photo with the camera.");
+    if (stored.error) return res.status(400).json({ error: stored.error });
     const result = update((db) => {
       const driver = fresh(db, req);
       driver.photoRecheck = true;
+      driver.photoPrivateId = stored.id;
       audit(db, { actorId: driver.id, action: "photo_recheck" });
       return { photoRecheck: true };
+    });
+    res.json(result);
+  });
+
+  app.post("/driver/documents/:type", auth("driver"), (req, res) => {
+    const type = String(req.params.type || "");
+    if (!["license", "registration", "insurance"].includes(type)) {
+      return res.status(400).json({ error: "That document is not on file." });
+    }
+    const stored = storePrivatePhoto(req.body.photoBase64, "Take a photo of the document with the camera.");
+    if (stored.error) return res.status(400).json({ error: stored.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.documents = driver.documents || [];
+      let doc = driver.documents.find((item) => item.type === type);
+      if (!doc) {
+        doc = { type, expiresAt: new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString(), status: "in_review" };
+        driver.documents.push(doc);
+      }
+      doc.status = "in_review";
+      doc.privateId = stored.id;
+      audit(db, { actorId: driver.id, action: "document_submitted", note: type });
+      return { documents: documentViews(driver), vehicle: driver.vehicle };
     });
     res.json(result);
   });
@@ -1255,8 +1321,26 @@ function createApp() {
         status: driver.status,
         level: driver.level,
         lifetimeCompleted: driver.lifetimeCompleted,
+        maxDistance: driver.preferences && driver.preferences.maxDistance,
       })),
     });
+  });
+
+  app.post("/admin/drivers/:id/miles", auth("admin"), (req, res) => {
+    const miles = Number(req.body.maxDistance);
+    if (!Number.isFinite(miles) || miles < 1 || miles > 30) {
+      return res.status(400).json({ error: "Enter a distance from 1 to 30 miles." });
+    }
+    const result = update((db) => {
+      const driver = db.drivers.find((item) => item.id === req.params.id);
+      if (!driver) return { error: "Driver not found.", status: 404 };
+      driver.preferences = driver.preferences || {};
+      driver.preferences.maxDistance = miles;
+      audit(db, { actorId: req.user.sub, action: "max_distance_set", targetId: driver.id, note: String(miles) });
+      return { ok: true, maxDistance: miles };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
   });
 
   app.post("/admin/drivers/:id/approve", auth("admin"), (req, res) => {
@@ -1550,8 +1634,18 @@ function rewardsFor(level) {
 
 function documentViews(driver) {
   return (driver.documents || []).map((doc) => {
-    const days = Math.ceil((new Date(doc.expiresAt).getTime() - Date.now()) / (24 * 60 * 60 * 1000));
-    return { ...doc, daysLeft: days, reminder: days <= 30 };
+    const expires = new Date(doc.expiresAt).getTime();
+    const days = Number.isFinite(expires) ? Math.ceil((expires - Date.now()) / (24 * 60 * 60 * 1000)) : null;
+    let state = "valid";
+    if (doc.status === "in_review") state = "in_review";
+    else if (days != null && days < 0) state = "expired";
+    else if (days != null && days <= 30) state = "expiring";
+    return {
+      type: doc.type,
+      daysLeft: days,
+      reminder: state === "expiring",
+      state,
+    };
   });
 }
 
@@ -1641,6 +1735,11 @@ function acceptOffer(db, driver, offerId) {
   offer.status = "accepted";
   order.driverId = driver.id;
   order.status = "accepted";
+  if (DEMO && driver.location && Number.isFinite(driver.location.lat) && Number.isFinite(driver.location.lng)) {
+    const here = driver.location;
+    order.restaurantLocation = { lat: here.lat + 0.0009, lng: here.lng + 0.0007 };
+    order.dropoff = { lat: here.lat - 0.01, lng: here.lng + 0.008 };
+  }
   if (order.pay.levelBonus == null) {
     order.pay.levelBonus = rules.levelBonus(driver.level);
     order.pay.driverTotal = rules.round(order.pay.driverTotal + order.pay.levelBonus);
@@ -1650,6 +1749,38 @@ function acceptOffer(db, driver, offerId) {
   });
   audit(db, { actorId: driver.id, action: "offer_accepted", orderId: order.id });
   return { delivery: driverView(db, order, true) };
+}
+
+function reopenSampleRequest(db) {
+  if (!DEMO) return;
+  const order = db.orders.find((item) => item.id === "ord_open");
+  if (!order || !["delivered", "returned"].includes(order.status)) return;
+  const driver = db.drivers.find((item) => item.id === order.driverId);
+  if (driver && order.countedForLevel && driver.lifetimeCompleted > 0) {
+    driver.lifetimeCompleted -= 1;
+    driver.level = rules.levelFor(driver.lifetimeCompleted);
+  }
+  order.status = "requested";
+  order.driverId = null;
+  order.proof = null;
+  order.rating = null;
+  order.locationChecks = { pickup: false, dropoff: false };
+  order.countedForLevel = false;
+  order.declines = [];
+  delete order.arrivedAt;
+  delete order.pickedUpAt;
+  delete order.deliveredAt;
+  delete order.waitingSince;
+  delete order.returnPay;
+  if (order.pay && order.pay.levelBonus) {
+    order.pay.driverTotal = rules.round(order.pay.driverTotal - order.pay.levelBonus);
+    delete order.pay.levelBonus;
+  }
+  order.requestedAt = new Date(Date.now() - 60 * 1000).toISOString();
+  order.readyAt = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+  db.offers.forEach((offer) => {
+    if (offer.orderId === order.id && (offer.status === "pending" || offer.status === "accepted")) offer.status = "expired";
+  });
 }
 
 function openRequestsFor(db, driver) {
@@ -1957,7 +2088,7 @@ function adminPage() {
 <script>
 let token = sessionStorage.getItem('pop_admin') || '';
 const api = (path, opts={}) => fetch(path, { ...opts, headers: { 'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}:{}) , ...(opts.headers||{}) }, body: opts.body ? JSON.stringify(opts.body) : undefined }).then(async r => { const d = await r.json(); if(!r.ok) throw new Error(d.error||'Error'); return d; });
-async function show(){ if(!token) return; document.getElementById('login').hidden = true; document.getElementById('app').hidden = false; const data = await api('/admin/drivers'); const audit = await api('/admin/audit'); const pays = await api('/admin/payment-issues'); document.getElementById('pay').textContent = pays.issues.map(i => i.at+' '+i.driverName+' '+(i.amount==null?'':'$'+i.amount+' ')+i.note).join('\\n'); document.getElementById('rows').innerHTML = '<tr><th>Name</th><th>Status</th><th>Level</th><th></th></tr>' + data.drivers.map(d => '<tr><td>'+d.name+'</td><td>'+d.status+'</td><td>'+d.level+' · '+d.lifetimeCompleted+'</td><td><button data-reply="'+d.id+'">Reply</button>'+(d.status!=='approved'?' <button data-id="'+d.id+'">Approve</button>':'')+'</td></tr>').join(''); document.getElementById('log').textContent = audit.audit.map(a => a.at+' '+a.action).join('\\n'); document.querySelectorAll('button[data-id]').forEach(btn => btn.onclick = async () => { await api('/admin/drivers/'+btn.dataset.id+'/approve', { method:'POST', body:{} }); show(); }); document.querySelectorAll('button[data-reply]').forEach(btn => btn.onclick = async () => { const text = prompt('Message to this driver'); if (!text) return; await api('/admin/drivers/'+btn.dataset.reply+'/dispatch', { method:'POST', body:{ text } }); }); }
+async function show(){ if(!token) return; document.getElementById('login').hidden = true; document.getElementById('app').hidden = false; const data = await api('/admin/drivers'); const audit = await api('/admin/audit'); const pays = await api('/admin/payment-issues'); document.getElementById('pay').textContent = pays.issues.map(i => i.at+' '+i.driverName+' '+(i.amount==null?'':'$'+i.amount+' ')+i.note).join('\\n'); document.getElementById('rows').innerHTML = '<tr><th>Name</th><th>Status</th><th>Level</th><th>Miles</th><th></th></tr>' + data.drivers.map(d => '<tr><td>'+d.name+'</td><td>'+d.status+'</td><td>'+d.level+' · '+d.lifetimeCompleted+'</td><td><input data-miles-for="'+d.id+'" value="'+(d.maxDistance == null ? 8 : d.maxDistance)+'" style="width:64px"></td><td><button data-miles="'+d.id+'">Save miles</button> <button data-reply="'+d.id+'">Reply</button>'+(d.status!=='approved'?' <button data-id="'+d.id+'">Approve</button>':'')+'</td></tr>').join(''); document.getElementById('log').textContent = audit.audit.map(a => a.at+' '+a.action).join('\\n'); document.querySelectorAll('button[data-id]').forEach(btn => btn.onclick = async () => { await api('/admin/drivers/'+btn.dataset.id+'/approve', { method:'POST', body:{} }); show(); }); document.querySelectorAll('button[data-reply]').forEach(btn => btn.onclick = async () => { const text = prompt('Message to this driver'); if (!text) return; await api('/admin/drivers/'+btn.dataset.reply+'/dispatch', { method:'POST', body:{ text } }); }); document.querySelectorAll('button[data-miles]').forEach(btn => btn.onclick = async () => { const input = document.querySelector('input[data-miles-for="'+btn.dataset.miles+'"]'); const maxDistance = Number(input && input.value); await api('/admin/drivers/'+btn.dataset.miles+'/miles', { method:'POST', body:{ maxDistance } }); show(); }); }
 document.getElementById('go').onclick = async () => { const data = await api('/auth/admin/login', { method:'POST', body:{ email: email.value, password: password.value } }); token = data.token; sessionStorage.setItem('pop_admin', token); show(); };
 document.getElementById('out').onclick = () => { token=''; sessionStorage.removeItem('pop_admin'); location.reload(); };
 if (token) show();
