@@ -390,8 +390,8 @@ function createApp() {
       if (!here) return { error: "You need to be at the stop before this can be confirmed.", status: 400 };
       let target = order.status === "picked_up" ? order.dropoff : order.restaurantLocation;
       const which = order.status === "picked_up" ? "dropoff" : "pickup";
-      // Demo seed restaurants are in SF; snap stops to the courier phone so testing works worldwide.
-      if (DEMO && here && (!target || !rules.near(here, target, 25))) {
+      // Demo seed restaurants are in SF; always snap the stop to the courier phone GPS for testing.
+      if (DEMO) {
         if (which === "pickup") {
           order.restaurantLocation = { lat: here.lat, lng: here.lng };
           target = order.restaurantLocation;
@@ -399,8 +399,7 @@ function createApp() {
           order.dropoff = { lat: here.lat, lng: here.lng };
           target = order.dropoff;
         }
-      }
-      if (!rules.near(here, target)) {
+      } else if (!rules.near(here, target)) {
         return { error: "You need to be at the stop before this can be confirmed.", status: 400 };
       }
       order.locationChecks[which] = true;
@@ -572,10 +571,9 @@ function createApp() {
       }
       const here = point(req.body);
       if (!here) return { error: "You need to be near the drop-off to finish.", status: 400 };
-      if (DEMO && (!order.dropoff || !rules.near(here, order.dropoff, 25))) {
+      if (DEMO) {
         order.dropoff = { lat: here.lat, lng: here.lng };
-      }
-      if (!rules.near(here, order.dropoff)) {
+      } else if (!rules.near(here, order.dropoff)) {
         return { error: "You need to be near the drop-off to finish.", status: 400 };
       }
       if (order.alcohol && String(req.body.pin || "") !== order.pin) {
