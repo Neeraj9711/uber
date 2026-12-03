@@ -6,11 +6,14 @@ const { ensure, update } = require("./store");
 const rules = require("./rules");
 const { localize } = require("./messages");
 const { storePrivatePhoto, readPrivatePhoto } = require("./photos");
+const maskedCalls = require("./maskedCalls");
+const payouts = require("./payouts");
+const identity = require("./identity");
+const backgroundChecks = require("./backgroundChecks");
+const jobs = require("./jobs");
 
 const DEMO = process.env.DEMO_MODE !== "false";
 const SECRET = process.env.JWT_SECRET || "pop-drivers-dev-secret";
-const MASKED_DIAL = "4155550136";
-const RESTAURANT_DIAL = "4155550148";
 const SUPPORT_DIAL = "4155550199";
 const PRIORITY_DIAL = "4155550188";
 
@@ -48,16 +51,22 @@ function createApp() {
   app.get("/app/release", (req, res) => {
     const client = String(req.query.version || "0.0.0");
     const deviceId = String(req.query.deviceId || "device");
+    const platform = String(req.query.platform || "").toLowerCase();
     const release = {
       version: process.env.APP_VERSION || "1.0.0",
       minVersion: process.env.APP_MIN_VERSION || "1.0.0",
       rolloutPercent: Number(process.env.APP_ROLLOUT_PERCENT || 100),
     };
     const inCohort = rules.inRollout(deviceId, release.rolloutPercent);
+    const androidStoreUrl = process.env.ANDROID_STORE_URL || "https://play.google.com/store/apps/details?id=com.popdrivers.driver";
+    const iosStoreUrl = process.env.IOS_STORE_URL || "https://apps.apple.com/app/id0000000000";
     res.json({
       ...release,
       inCohort,
       updateRequired: rules.versionBelow(client, release.minVersion) && inCohort,
+      storeUrl: platform === "ios" ? iosStoreUrl : androidStoreUrl,
+      androidStoreUrl,
+      iosStoreUrl,
     });
   });
 
@@ -103,13 +112,15 @@ function createApp() {
       otp.attempts += 1;
       if (!bcrypt.compareSync(code, otp.codeHash)) return generic;
       const previous = driver.deviceId;
-      driver.deviceId = deviceId;
-      driver.sessionVersion += 1;
-      if (previous && previous !== deviceId) {
-        audit(db, { actorId: driver.id, action: "driver_new_device" });
-      }
+      const switched = Boolean(previous && previous !== deviceId);
+      bindDriverDevice(db, driver, deviceId, switched);
       audit(db, { actorId: driver.id, action: "driver_sign_in" });
-      return { token: signToken(driverToken(driver)), driver: publicDriver(driver) };
+      return {
+        token: signToken(driverToken(driver)),
+        driver: publicDriver(driver),
+        newDevice: switched,
+        message: switched ? "A new phone signed in. Other phones were signed out." : undefined,
+      };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -131,11 +142,12 @@ function createApp() {
       driver.firstName = name.split(/\s+/)[0] || name;
       driver.email = email;
       driver.passwordHash = bcrypt.hashSync(password, 8);
-      driver.status = "approved";
-      driver.trainingComplete = true;
+      driver.status = "action_needed";
+      driver.trainingComplete = false;
       driver.vehicle = "bicycle";
-      driver.deviceId = String(req.body.deviceId || "device");
+      bindDriverDevice(db, driver, String(req.body.deviceId || "device"), false);
       db.drivers.push(driver);
+      syncDriverEntities(db, driver);
       audit(db, { actorId: driver.id, action: "driver_email_signup" });
       return { token: signToken(driverToken(driver)), driver: publicDriver(driver) };
     });
@@ -154,10 +166,16 @@ function createApp() {
       if (!driver || !driver.passwordHash || !bcrypt.compareSync(password, driver.passwordHash)) {
         return { error: "Could not sign in.", status: 401 };
       }
-      driver.deviceId = deviceId;
-      driver.sessionVersion += 1;
+      const previous = driver.deviceId;
+      const switched = Boolean(previous && previous !== deviceId);
+      bindDriverDevice(db, driver, deviceId, switched);
       audit(db, { actorId: driver.id, action: "driver_email_sign_in" });
-      return { token: signToken(driverToken(driver)), driver: publicDriver(driver) };
+      return {
+        token: signToken(driverToken(driver)),
+        driver: publicDriver(driver),
+        newDevice: switched,
+        message: switched ? "A new phone signed in. Other phones were signed out." : undefined,
+      };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -177,13 +195,14 @@ function createApp() {
       if (db.staff.some((item) => item.email === email)) {
         return { error: "That email is already in use.", status: 409 };
       }
+      const businessPhone = normalizePhone(req.body.phone);
       const restaurant = {
         id: crypto.randomUUID(),
         name: restaurantName.slice(0, 80),
         zone: "mission",
         location: { lat: 37.7749, lng: -122.4194 },
         address: "San Francisco",
-        phone: "",
+        phone: businessPhone,
         posSecret: crypto.randomBytes(16).toString("hex"),
         posConnected: false,
         posProvider: null,
@@ -301,8 +320,18 @@ function createApp() {
       }
       const blocked = online ? rules.deviceProblem(req.body) : "";
       if (blocked) return { error: blocked, status: 403 };
+      if (online && req.body.location) {
+        const here = point(req.body.location);
+        if (here) {
+          if (!DEMO) {
+            const jump = rules.locationJumpProblem(lastDriverLocation(driver), here);
+            if (jump) return { error: jump, status: 403 };
+          }
+          rememberDriverLocation(driver, here);
+          driver.location = here;
+        }
+      }
       driver.online = online;
-      if (online && req.body.location) driver.location = point(req.body.location) || driver.location;
       audit(db, { actorId: driver.id, action: online ? "driver_online" : "driver_offline" });
       const offer = online ? matchWaiting(db, driver) : null;
       return { online: driver.online, offer: offer ? offerPayload(db, offer) : null };
@@ -382,12 +411,18 @@ function createApp() {
 
   app.post("/driver/delivery/arrived", auth("driver"), (req, res) => {
     const result = update((db) => {
-      const order = mustActive(db, fresh(db, req).id);
+      const driver = fresh(db, req);
+      const order = mustActive(db, driver.id);
       if (order.error) return order;
       const blocked = rules.deviceProblem(req.body);
       if (blocked) return { error: blocked, status: 403 };
       const here = point(req.body);
       if (!here) return { error: "You need to be at the stop before this can be confirmed.", status: 400 };
+      if (!DEMO) {
+        const jump = rules.locationJumpProblem(lastDriverLocation(driver), here);
+        if (jump) return { error: jump, status: 403 };
+      }
+      rememberDriverLocation(driver, here);
       let target = order.status === "picked_up" ? order.dropoff : order.restaurantLocation;
       const which = order.status === "picked_up" ? "dropoff" : "pickup";
       // Demo seed restaurants are in SF; always snap the stop to the courier phone GPS for testing.
@@ -422,14 +457,50 @@ function createApp() {
       if (order.kitchenLate) {
         return { delivery: driverView(db, order, true), note: "Wait pay is already on this order." };
       }
-      const minutes = DEMO ? 16 : 0;
-      const billable = Math.max(0, minutes - 10);
+      const readyAt = new Date(order.readyAt || Date.now()).getTime();
+      const graceEnds = readyAt + 10 * 60 * 1000;
+      const now = Date.now();
+      if (now < graceEnds && !(DEMO && req.body.force)) {
+        const left = Math.max(1, Math.ceil((graceEnds - now) / 60000));
+        return { error: `Wait pay starts ${left} minute(s) after the ready time.`, status: 400 };
+      }
+      const waitedAfterGrace = Math.max(0, Math.round((now - graceEnds) / 60000));
+      const billable = DEMO && waitedAfterGrace === 0 ? 6 : waitedAfterGrace;
       order.pay.wait = rules.round(billable * 0.2);
       order.pay.driverTotal = rules.round(order.pay.driverBase + order.pay.driverMiles + order.pay.boost + order.pay.tip + order.pay.wait);
       order.pay.restaurantFee = rules.round(order.pay.restaurantFee + order.pay.wait);
       order.kitchenLate = true;
-      audit(db, { actorId: order.driverId, action: "kitchen_late", orderId: order.id });
+      order.waitPayStartedAt = new Date(graceEnds).toISOString();
+      audit(db, { actorId: order.driverId, action: "kitchen_late", orderId: order.id, billableMinutes: billable });
       return { delivery: driverView(db, order, true), note: "Late food is not counted against your on-time record." };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.post("/driver/delivery/report-problem", auth("driver"), (req, res) => {
+    const note = String(req.body.note || "").trim();
+    if (note.length < 3) return res.status(400).json({ error: "Describe the restaurant problem." });
+    const result = update((db) => {
+      const order = mustActive(db, fresh(db, req).id);
+      if (order.error) return order;
+      if (order.status !== "accepted" && order.status !== "at_pickup") {
+        return { error: "Report a restaurant problem during pickup.", status: 400 };
+      }
+      db.safetyReports = db.safetyReports || [];
+      const report = {
+        id: crypto.randomUUID(),
+        driverId: order.driverId,
+        orderId: order.id,
+        type: "restaurant",
+        note: note.slice(0, 240),
+        lat: Number(req.body.lat),
+        lng: Number(req.body.lng),
+        at: new Date().toISOString(),
+      };
+      db.safetyReports.push(report);
+      audit(db, { actorId: order.driverId, action: "pickup_problem", orderId: order.id, note: report.note });
+      return { ok: true, message: "Dispatch has the restaurant problem report.", delivery: driverView(db, order, true) };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -440,7 +511,15 @@ function createApp() {
       const order = mustActive(db, fresh(db, req).id);
       if (order.error) return order;
       if (!order.locationChecks.pickup) return { error: "Confirm that you are at the restaurant first.", status: 400 };
-      if (!req.body.orderChecked || !req.body.bagsChecked || !req.body.drinksChecked) {
+      const items = cleanItems(order.items || []);
+      if (items.length) {
+        const selected = Array.isArray(req.body.itemChecks) ? req.body.itemChecks : [];
+        const all = items.every((_, index) => selected[index] === true);
+        if (!all) return { error: "Select each item that matches the bag.", status: 400 };
+      } else if (!req.body.orderChecked) {
+        return { error: "Complete the pickup checklist.", status: 400 };
+      }
+      if (!req.body.bagsChecked || !req.body.drinksChecked) {
         return { error: "Complete the pickup checklist.", status: 400 };
       }
       order.status = "picked_up";
@@ -453,22 +532,85 @@ function createApp() {
   });
 
   app.post("/driver/delivery/call", auth("driver"), (req, res) => {
-    const db = ensure();
-    const order = activeOrder(db, req.driver.id);
-    if (!order) return res.status(404).json({ error: "No active delivery." });
-    update((current) => audit(current, { actorId: req.driver.id, action: "masked_call", orderId: order.id }));
-    res.json({ display: "(415) 555-0136", dial: `tel:${MASKED_DIAL}` });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      const order = mustActive(db, driver.id);
+      if (order.error) return order;
+      if (order.status !== "picked_up" && order.status !== "waiting_customer") {
+        return { error: "Call the customer after pickup.", status: 400 };
+      }
+      const created = maskedCalls.createMaskedCallSession(db, {
+        orderId: order.id,
+        callerPhone: driver.phone,
+        calleePhone: order.phone,
+        purpose: "customer",
+        actorId: driver.id,
+      });
+      if (created.error) return created;
+      audit(db, {
+        actorId: driver.id,
+        action: "masked_call",
+        orderId: order.id,
+        sessionId: created.session.id,
+        provider: created.session.provider,
+      });
+      return created.response;
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
   });
 
   app.post("/driver/delivery/call-restaurant", auth("driver"), (req, res) => {
-    const db = ensure();
-    const order = activeOrder(db, req.driver.id);
-    if (!order) return res.status(404).json({ error: "No active delivery." });
-    if (order.status !== "accepted" && order.status !== "at_pickup") {
-      return res.status(400).json({ error: "Call the restaurant during pickup." });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      const order = mustActive(db, driver.id);
+      if (order.error) return order;
+      if (order.status !== "accepted" && order.status !== "at_pickup") {
+        return { error: "Call the restaurant during pickup.", status: 400 };
+      }
+      const restaurant = restaurantById(db, order.restaurantId);
+      if (!restaurant) return { error: "Restaurant not found.", status: 404 };
+      const created = maskedCalls.createMaskedCallSession(db, {
+        orderId: order.id,
+        callerPhone: driver.phone,
+        calleePhone: restaurant.phone,
+        purpose: "restaurant",
+        actorId: driver.id,
+      });
+      if (created.error) return created;
+      audit(db, {
+        actorId: driver.id,
+        action: "masked_restaurant_call",
+        orderId: order.id,
+        restaurantId: restaurant.id,
+        sessionId: created.session.id,
+        provider: created.session.provider,
+      });
+      return created.response;
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.post("/twilio/voice", express.urlencoded({ extended: false }), (req, res) => {
+    if (!maskedCalls.validateTwilioSignature(req)) {
+      return res.status(403).type("text/plain").send("Forbidden");
     }
-    update((current) => audit(current, { actorId: req.driver.id, action: "masked_restaurant_call", orderId: order.id }));
-    res.json({ display: "(415) 555-0148", dial: `tel:${RESTAURANT_DIAL}` });
+    const db = ensure();
+    const session = maskedCalls.findSessionForInbound(db, req.body.From, req.body.To);
+    if (!session) {
+      return res.type("text/xml").send(maskedCalls.twimlReject("No active Pop Drivers call was found for this number."));
+    }
+    update((current) => {
+      audit(current, {
+        actorId: session.actorId,
+        action: "masked_call_bridged",
+        orderId: session.orderId,
+        sessionId: session.id,
+        purpose: session.purpose,
+      });
+    });
+    res.type("text/xml").send(maskedCalls.twimlDial(session.calleePhone, session.proxyNumber));
   });
 
   app.get("/driver/support", auth("driver"), (req, res) => {
@@ -538,7 +680,7 @@ function createApp() {
       order.texts = order.texts || [];
       order.texts.push({ at: new Date().toISOString(), body: message.slice(0, 240) });
       audit(db, { actorId: order.driverId, action: "masked_text", orderId: order.id });
-      return { display: "(415) 555-0136", sent: true };
+      return { display: maskedCalls.formatDisplay(maskedCalls.CUSTOMER_PROXY_NUMBER), sent: true };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -571,13 +713,18 @@ function createApp() {
       }
       const here = point(req.body);
       if (!here) return { error: "You need to be near the drop-off to finish.", status: 400 };
+      if (!DEMO) {
+        const jump = rules.locationJumpProblem(lastDriverLocation(driver), here);
+        if (jump) return { error: jump, status: 403 };
+      }
+      rememberDriverLocation(driver, here);
       if (DEMO) {
         order.dropoff = { lat: here.lat, lng: here.lng };
       } else if (!rules.near(here, order.dropoff)) {
         return { error: "You need to be near the drop-off to finish.", status: 400 };
       }
-      if (order.alcohol && String(req.body.pin || "") !== order.pin) {
-        return { error: "Enter the alcohol PIN from the customer.", status: 400 };
+      if (needsDeliveryPin(order) && String(req.body.pin || "") !== String(order.pin || "")) {
+        return { error: "Enter the customer PIN for this alcohol or high-value order.", status: 400 };
       }
       const blocked = rules.deviceProblem(req.body);
       if (blocked) return { error: blocked, status: 403 };
@@ -623,6 +770,7 @@ function createApp() {
             at: new Date().toISOString(),
           });
         }
+        syncDriverEntities(db, driver);
       }
       driver.online = true;
       audit(db, { actorId: driver.id, action: "delivered", orderId: order.id });
@@ -639,8 +787,41 @@ function createApp() {
       if (order.status !== "picked_up") return { error: "This step is available after pickup.", status: 400 };
       order.status = "waiting_customer";
       order.waitingSince = new Date().toISOString();
+      order.dispatchNotified = false;
       audit(db, { actorId: order.driverId, action: "customer_unreachable", orderId: order.id });
-      return { delivery: driverView(db, order, true), waitMinutes: 8 };
+      return {
+        delivery: driverView(db, order, true),
+        waitMinutes: unreachableWaitMinutes(),
+        note: "Wait with the order, then contact dispatch before returning.",
+      };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.post("/driver/delivery/contact-dispatch", auth("driver"), (req, res) => {
+    const result = update((db) => {
+      const order = mustActive(db, fresh(db, req).id);
+      if (order.error) return order;
+      if (order.status !== "waiting_customer") {
+        return { error: "Start the can't-reach wait before contacting dispatch.", status: 400 };
+      }
+      order.dispatchNotified = true;
+      order.dispatchNotifiedAt = new Date().toISOString();
+      db.dispatchMessages = db.dispatchMessages || [];
+      db.dispatchMessages.push({
+        id: crypto.randomUUID(),
+        driverId: order.driverId,
+        from: "driver",
+        text: `Can't reach customer on order ${orderCode(order.id)}. Waiting at drop-off.`,
+        at: new Date().toISOString(),
+        orderId: order.id,
+      });
+      audit(db, { actorId: order.driverId, action: "unreachable_dispatch", orderId: order.id });
+      return {
+        delivery: driverView(db, order, true),
+        message: "Dispatch has the wait and your location for this delivery.",
+      };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -651,9 +832,15 @@ function createApp() {
       const order = mustActive(db, fresh(db, req).id);
       if (order.error) return order;
       if (order.status !== "waiting_customer") return { error: "Contact the customer before returning the order.", status: 400 };
-      const waited = Date.now() - new Date(order.waitingSince).getTime();
-      if (waited < 8 * 60 * 1000 && !(DEMO && req.body.demo)) {
-        return { error: "Wait 8 minutes, then contact dispatch.", status: 400 };
+      const waited = Date.now() - new Date(order.waitingSince || 0).getTime();
+      const needMs = unreachableWaitMs();
+      const demoBypass = DEMO && req.body.demo;
+      if (!demoBypass && waited < needMs) {
+        const left = Math.max(1, Math.ceil((needMs - waited) / 60000));
+        return { error: `Wait ${left} more minute(s), then contact dispatch before returning.`, status: 400 };
+      }
+      if (!demoBypass && !order.dispatchNotified) {
+        return { error: "Contact dispatch before returning the order.", status: 400 };
       }
       order.status = "returned";
       order.returnPay = 4;
@@ -687,6 +874,7 @@ function createApp() {
       pastWeeks: split.pastWeeks,
       deliveries: detailed,
       cashOutFee: rules.cashOutFee(req.driver.level, req.driver.cashoutsThisWeek),
+      payouts: payoutHistory(db, req.driver.id),
     });
   });
 
@@ -700,7 +888,13 @@ function createApp() {
         const name = restaurantById(db, item.restaurantId).name.replace(/,/g, " ");
         lines.push(`${item.deliveredAt || item.createdAt},${name},${item.distanceMiles || 0},${pay},${item.status}`);
       });
-    res.type("text/csv").send(lines.join("\n"));
+    const csv = lines.join("\n");
+    const filename = `pop-drivers-mileage-${new Date().toISOString().slice(0, 10)}.csv`;
+    if (String(req.get("accept") || "").includes("text/csv") && !req.query.format) {
+      res.setHeader("content-disposition", `attachment; filename="${filename}"`);
+      return res.type("text/csv").send(csv);
+    }
+    res.json({ csv, filename, rows: lines.length - 1 });
   });
 
   app.get("/driver/map", auth("driver"), (req, res) => {
@@ -727,12 +921,45 @@ function createApp() {
   app.post("/driver/cashout", auth("driver"), (req, res) => {
     const result = update((db) => {
       const driver = fresh(db, req);
+      if (!driver.bankLast4 && driver.payoutAccount?.status !== "verified") {
+        return { error: "Finish payout setup before cash-out.", status: 400 };
+      }
+      if (driver.pendingPayout && new Date(driver.pendingPayout.holdUntil).getTime() > Date.now()) {
+        return { error: "The new payout account is still on the 48-hour hold.", status: 400 };
+      }
       const fee = rules.cashOutFee(driver.level, driver.cashoutsThisWeek);
       if (fee === 0 && driver.level === "silver") driver.cashoutsThisWeek += 1;
       else if (fee > 0) driver.cashoutsThisWeek += 1;
-      audit(db, { actorId: driver.id, action: "cashout", fee });
-      return { fee, message: fee === 0 ? "Instant cash-out is free at your level." : `Instant cash-out fee is $${fee.toFixed(2)}.` };
+      const amount = rules.round(Math.max(0, Number(req.body.amount) || rules.earningsSplit(
+        (db.orders || [])
+          .filter((item) => item.driverId === driver.id && ["delivered", "returned"].includes(item.status))
+          .map((item) => ({
+            at: item.deliveredAt || item.createdAt,
+            pay: item.pay,
+            returnPay: item.returnPay || 0,
+            distanceMiles: item.distanceMiles || 0,
+          }))
+      ).week));
+      db.payoutEvents = db.payoutEvents || [];
+      const event = {
+        id: crypto.randomUUID(),
+        driverId: driver.id,
+        type: "instant_cashout",
+        amount: rules.round(Math.max(0, amount - fee)),
+        fee,
+        bankLast4: driver.bankLast4 || null,
+        at: new Date().toISOString(),
+      };
+      db.payoutEvents.push(event);
+      audit(db, { actorId: driver.id, action: "cashout", fee, amount: event.amount });
+      return {
+        fee,
+        amount: event.amount,
+        payout: event,
+        message: fee === 0 ? "Instant cash-out is free at your level." : `Instant cash-out fee is $${fee.toFixed(2)}.`,
+      };
     });
+    if (result.error) return res.status(result.status || 400).json({ error: result.error });
     res.json(result);
   });
 
@@ -745,22 +972,58 @@ function createApp() {
 
   app.post("/jobs/monthly-review", (req, res) => {
     const now = DEMO && req.body && req.body.now ? new Date(req.body.now) : new Date();
-    const result = update((db) => applyMonthlyReview(db, now));
+    const result = update((db) => jobs.applyMonthlyReview(db, now, syncDriverEntities));
     res.json(result);
+  });
+
+  app.post("/jobs/document-reminders", (req, res) => {
+    const now = DEMO && req.body && req.body.now ? new Date(req.body.now) : new Date();
+    const result = update((db) => jobs.applyDocumentReminders(db, now));
+    res.json(result);
+  });
+
+  app.get("/jobs/status", (_req, res) => {
+    const db = ensure();
+    res.json({
+      lastQualityReview: db.lastQualityReview || null,
+      lastDocumentReminder: db.lastDocumentReminder || null,
+      intervalMs: Number(process.env.JOBS_INTERVAL_MS || 60 * 60 * 1000),
+      scheduler: Boolean(app.locals.jobsStarted),
+    });
   });
 
   app.post("/driver/level/dispute", auth("driver"), (req, res) => {
     const note = String(req.body.note || "").trim();
+    const targetId = String(req.body.targetId || "").trim();
+    const targetType = req.body.targetType === "late" ? "late" : "rating";
     if (note.length < 5) return res.status(400).json({ error: "Tell us what should be reviewed." });
+    if (!targetId) return res.status(400).json({ error: "Choose the rating or late pickup to dispute." });
     const result = update((db) => {
       const driver = fresh(db, req);
-      const recent = db.disputes.find(
-        (item) => item.driverId === driver.id && Date.now() - new Date(item.at).getTime() < 7 * 24 * 60 * 60 * 1000
+      const lines = qualityLines(db, driver);
+      const target = targetType === "late"
+        ? lines.latePickups.find((item) => item.id === targetId)
+        : lines.ratings.find((item) => item.id === targetId);
+      if (!target) return { error: "That rating or late pickup was not found.", status: 404 };
+      const age = Date.now() - new Date(target.at).getTime();
+      if (age > 7 * 24 * 60 * 60 * 1000) {
+        return { error: "You can dispute an item within 7 days of when it counted.", status: 400 };
+      }
+      const already = (db.disputes || []).find(
+        (item) => item.driverId === driver.id && item.targetId === targetId && item.targetType === targetType
       );
-      if (recent) return { error: "You can dispute one item every 7 days.", status: 400 };
-      db.disputes.push({ id: crypto.randomUUID(), driverId: driver.id, note, at: new Date().toISOString() });
-      audit(db, { actorId: driver.id, action: "level_dispute" });
-      return { ok: true };
+      if (already) return { error: "That item was already disputed.", status: 409 };
+      db.disputes.push({
+        id: crypto.randomUUID(),
+        driverId: driver.id,
+        note,
+        targetId,
+        targetType,
+        targetAt: target.at,
+        at: new Date().toISOString(),
+      });
+      audit(db, { actorId: driver.id, action: "level_dispute", targetId, targetType });
+      return { ok: true, message: "Dispatch has your dispute for that item." };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -769,20 +1032,25 @@ function createApp() {
   app.get("/driver/shifts", auth("driver"), (req, res) => {
     const db = ensure();
     res.json({
-      shifts: db.shifts.map((shift) => shiftView(shift, req.driver, db)),
+      shifts: (db.shifts || [])
+        .filter((shift) => !shift.cancelledAt)
+        .map((shift) => shiftView(shift, req.driver, db)),
     });
   });
 
   app.post("/driver/shifts/:id/book", auth("driver"), (req, res) => {
     const result = update((db) => {
       const driver = fresh(db, req);
-      const shift = db.shifts.find((item) => item.id === req.params.id);
+      const shift = ensureShiftBookingWindows(
+        (db.shifts || []).find((item) => item.id === req.params.id && !item.cancelledAt)
+      );
       if (!shift) return { error: "Shift not found.", status: 404 };
       if (shift.bookedBy) return { error: "That shift is already booked.", status: 409 };
-      const lead = rules.shiftLeadHours(driver.level);
-      if (!lead) return { error: "Restaurant shifts open at Silver.", status: 403 };
-      const opens = new Date(shift.start).getTime() - lead * 60 * 60 * 1000;
-      if (Date.now() < opens) return { error: "This shift is not open for your level yet.", status: 403 };
+      const opensAt = shift.booking_opens_at_by_level?.[driver.level];
+      if (!opensAt) return { error: "Restaurant shifts open at Silver.", status: 403 };
+      if (Date.now() < new Date(opensAt).getTime()) {
+        return { error: "This shift is not open for your level yet.", status: 403 };
+      }
       shift.bookedBy = driver.id;
       audit(db, { actorId: driver.id, action: "shift_booked", shiftId: shift.id });
       return { shift: shiftView(shift, driver, db) };
@@ -821,6 +1089,32 @@ function createApp() {
     res.json(preferenceView(ensure(), req.driver));
   });
 
+  app.get("/driver/account/devices", auth("driver"), (req, res) => {
+    const driver = req.driver;
+    res.json({
+      currentDeviceId: driver.deviceId || null,
+      devices: (driver.devices || []).slice().reverse().map((item) => ({
+        deviceId: item.deviceId,
+        label: item.label || "Phone",
+        lastSeenAt: item.lastSeenAt,
+        current: item.deviceId === driver.deviceId,
+      })),
+    });
+  });
+
+  app.post("/driver/account/sign-out-everywhere", auth("driver"), (req, res) => {
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.sessionVersion += 1;
+      driver.deviceId = null;
+      driver.devices = [];
+      syncDriverEntities(db, driver);
+      audit(db, { actorId: driver.id, action: "sign_out_everywhere" });
+      return { ok: true, message: "Every phone was signed out." };
+    });
+    res.json(result);
+  });
+
   app.put("/driver/preferences", auth("driver"), (req, res) => {
     const result = update((db) => {
       const driver = fresh(db, req);
@@ -834,8 +1128,98 @@ function createApp() {
         zones: Array.isArray(body.zones) ? body.zones.map(String).slice(0, 5) : driver.preferences.zones,
         favorites: rules.LEVEL_RANK[driver.level] >= rules.LEVEL_RANK.platinum ? favorites : [],
       };
+      syncDriverEntities(db, driver);
       audit(db, { actorId: driver.id, action: "preferences_saved" });
       return preferenceView(db, driver);
+    });
+    res.json(result);
+  });
+
+  app.get("/driver/payout", auth("driver"), async (req, res) => {
+    if (payouts.stripeConfigured() && req.driver.payoutAccount?.accountId) {
+      const refreshed = await payouts.refreshStripeStatus(req.driver);
+      if (refreshed.error) return res.status(refreshed.status || 502).json({ error: refreshed.error });
+      if (refreshed.patch) {
+        update((db) => {
+          const driver = fresh(db, req);
+          driver.payoutAccount = { ...(driver.payoutAccount || {}), ...refreshed.patch };
+          if (refreshed.patch.status === "verified" && refreshed.patch.bankLast4) {
+            driver.bankLast4 = refreshed.patch.bankLast4;
+          }
+        });
+      }
+    }
+    const db = ensure();
+    const driver = db.drivers.find((item) => item.id === req.driver.id) || req.driver;
+    res.json({
+      account: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+      tax: payouts.publicTax(driver.taxProfile, payouts.yearFormsForDriver(db, driver.id)),
+    });
+  });
+
+  app.post("/driver/payout/onboard", auth("driver"), async (req, res) => {
+    const started = await payouts.startOnboarding(req.driver, {
+      returnUrl: req.body.returnUrl,
+      refreshUrl: req.body.refreshUrl,
+    });
+    if (started.error) return res.status(started.status || 502).json({ error: started.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.payoutAccount = {
+        ...(driver.payoutAccount || payouts.emptyAccount()),
+        provider: started.provider,
+        accountId: started.accountId,
+        status: started.status,
+        onboardingUrl: started.onboardingUrl || null,
+        updatedAt: new Date().toISOString(),
+      };
+      audit(db, { actorId: driver.id, action: "payout_onboard_started", note: started.provider });
+      return {
+        account: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+        message: started.message,
+      };
+    });
+    res.json(result);
+  });
+
+  app.post("/driver/payout/onboard/complete", auth("driver"), (req, res) => {
+    if (payouts.stripeConfigured()) {
+      return res.status(400).json({ error: "Finish payout setup with the provider link, then refresh status." });
+    }
+    const completed = payouts.completeDemoOnboarding(req.body || {});
+    if (completed.error) return res.status(completed.status).json({ error: completed.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      const previous = driver.bankLast4;
+      const holdUntil = previous
+        ? new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString()
+        : null;
+      driver.payoutAccount = completed.account;
+      if (previous && previous !== completed.account.bankLast4) {
+        driver.pendingPayout = {
+          last4: completed.account.bankLast4,
+          holdUntil,
+          previousLast4: previous,
+          bankName: completed.account.bankName,
+        };
+        db.inbox.push({
+          id: crypto.randomUUID(),
+          driverId: driver.id,
+          title: "Payout account change",
+          body: "A new payout account was requested. The first payout waits 48 hours. If this was not you, call support.",
+          at: new Date().toISOString(),
+        });
+      } else {
+        driver.bankLast4 = completed.account.bankLast4;
+        driver.pendingPayout = null;
+      }
+      maybeAdvanceOnboarding(driver);
+      audit(db, { actorId: driver.id, action: previous ? "payout_change_completed" : "payout_onboard_completed" });
+      return {
+        account: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+        driver: publicDriver(driver),
+        checklist: onboardingChecklist(driver),
+      };
     });
     res.json(result);
   });
@@ -844,6 +1228,7 @@ function createApp() {
     const phone = req.driver.phone;
     const code = String(req.body.code || "");
     const last4 = String(req.body.last4 || "");
+    const bankName = String(req.body.bankName || "").trim().slice(0, 60);
     if (!/^\d{4}$/.test(last4)) return res.status(400).json({ error: "Enter the last 4 digits only." });
     const result = update((db) => {
       const driver = fresh(db, req);
@@ -852,7 +1237,14 @@ function createApp() {
         return { error: "Enter a current code from your phone.", status: 401 };
       }
       const holdUntil = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
-      driver.pendingPayout = { last4, holdUntil, previousLast4: driver.bankLast4 };
+      driver.pendingPayout = { last4, holdUntil, previousLast4: driver.bankLast4, bankName: bankName || null };
+      if (driver.payoutAccount) {
+        driver.payoutAccount = {
+          ...driver.payoutAccount,
+          status: "pending_change",
+          updatedAt: new Date().toISOString(),
+        };
+      }
       audit(db, { actorId: driver.id, action: "payout_change_requested" });
       db.inbox.push({
         id: crypto.randomUUID(),
@@ -861,10 +1253,52 @@ function createApp() {
         body: "A new payout account was requested. The first payout waits 48 hours. If this was not you, call support.",
         at: new Date().toISOString(),
       });
-      return { pending: driver.pendingPayout };
+      return {
+        pending: driver.pendingPayout,
+        account: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+      };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
+  });
+
+  app.get("/driver/tax", auth("driver"), (req, res) => {
+    const db = ensure();
+    const driver = db.drivers.find((item) => item.id === req.driver.id) || req.driver;
+    res.json(payouts.publicTax(driver.taxProfile, payouts.yearFormsForDriver(db, driver.id)));
+  });
+
+  app.post("/driver/tax/w9", auth("driver"), (req, res) => {
+    const submitted = payouts.submitW9(req.body || {});
+    if (submitted.error) return res.status(submitted.status).json({ error: submitted.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.taxProfile = {
+        ...(driver.taxProfile || payouts.emptyTax()),
+        w9: submitted.w9,
+      };
+      audit(db, { actorId: driver.id, action: "tax_w9_submitted" });
+      db.inbox.push({
+        id: crypto.randomUUID(),
+        driverId: driver.id,
+        title: "W-9 received",
+        body: "Your W-9 attestation is on file. Year-end forms use this legal name and TIN last 4 only.",
+        at: new Date().toISOString(),
+      });
+      return payouts.publicTax(driver.taxProfile, payouts.yearFormsForDriver(db, driver.id));
+    });
+    res.json(result);
+  });
+
+  app.get("/driver/tax/forms/:year", auth("driver"), (req, res) => {
+    const db = ensure();
+    const exported = payouts.taxFormCsv(db, req.driver, req.params.year);
+    if (exported.error) return res.status(exported.status).json({ error: exported.error });
+    if (String(req.get("accept") || "").includes("text/csv") && !req.query.format) {
+      res.setHeader("content-disposition", `attachment; filename="${exported.filename}"`);
+      return res.type("text/csv").send(exported.csv);
+    }
+    res.json(exported);
   });
 
   app.get("/driver/documents", auth("driver"), (req, res) => {
@@ -872,7 +1306,7 @@ function createApp() {
   });
 
   app.get("/driver/profile/photo", auth("driver"), (req, res) => {
-    const file = readPrivatePhoto(req.driver.photoPrivateId);
+    const file = readPrivatePhoto(req.driver.photoPrivateId || req.driver.profilePhotoId);
     if (!file) return res.status(404).json({ error: "No profile photo yet." });
     res.json({ photoBase64: file.toString("base64") });
   });
@@ -882,10 +1316,41 @@ function createApp() {
     if (stored.error) return res.status(400).json({ error: stored.error });
     const result = update((db) => {
       const driver = fresh(db, req);
-      driver.photoRecheck = true;
       driver.photoPrivateId = stored.id;
-      audit(db, { actorId: driver.id, action: "photo_recheck" });
-      return { photoRecheck: true };
+      driver.profilePhotoId = stored.id;
+      const license = (driver.documents || []).find((item) => item.type === "license" && item.privateId);
+      const check = identity.verifySelfie({
+        selfieId: stored.id,
+        licenseId: license?.privateId || null,
+        driverId: driver.id,
+      });
+      driver.identityCheck = check;
+      // Photo changes always need a selfie re-check before restaurants see the new photo.
+      driver.photoRecheck = true;
+      audit(db, { actorId: driver.id, action: "photo_recheck", note: check.status });
+      return {
+        photoRecheck: driver.photoRecheck,
+        identity: identity.publicCheck(check),
+        driver: publicDriver(driver),
+      };
+    });
+    res.json(result);
+  });
+
+  app.get("/driver/identity", auth("driver"), (req, res) => {
+    res.json({ identity: identity.publicCheck(req.driver.identityCheck) });
+  });
+
+  app.post("/driver/identity/complete", auth("driver"), (req, res) => {
+    const completed = identity.completeProvider(req.driver.identityCheck, { passed: req.body.passed !== false });
+    if (completed.error) return res.status(completed.status).json({ error: completed.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.identityCheck = completed.check;
+      driver.photoRecheck = completed.check.status !== "matched";
+      maybeAdvanceOnboarding(driver);
+      audit(db, { actorId: driver.id, action: "identity_provider_complete", note: completed.check.status });
+      return { identity: identity.publicCheck(driver.identityCheck), driver: publicDriver(driver) };
     });
     res.json(result);
   });
@@ -902,46 +1367,224 @@ function createApp() {
       driver.documents = driver.documents || [];
       let doc = driver.documents.find((item) => item.type === type);
       if (!doc) {
-        doc = { type, expiresAt: new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString(), status: "in_review" };
+        doc = {
+          type,
+          expiresAt: new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString(),
+          status: "in_review",
+          remindersSent: [],
+        };
         driver.documents.push(doc);
       }
       doc.status = "in_review";
       doc.privateId = stored.id;
+      doc.remindersSent = [];
       audit(db, { actorId: driver.id, action: "document_submitted", note: type });
       return { documents: documentViews(driver), vehicle: driver.vehicle };
     });
     res.json(result);
   });
 
+  app.get("/driver/background-check", auth("driver"), (req, res) => {
+    res.json({ backgroundCheck: backgroundChecks.publicCheck(req.driver.backgroundCheck) });
+  });
+
+  app.post("/driver/background-check/start", auth("driver"), (req, res) => {
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      if (driver.backgroundCheck?.status === "clear") {
+        return { backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck), driver: publicDriver(driver) };
+      }
+      const started = backgroundChecks.start(driver);
+      driver.backgroundCheck = started.check;
+      audit(db, { actorId: driver.id, action: "background_check_started", note: started.check.provider });
+      return {
+        backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck),
+        driver: publicDriver(driver),
+      };
+    });
+    res.json(result);
+  });
+
+  app.post("/driver/background-check/complete", auth("driver"), (req, res) => {
+    const completed = backgroundChecks.complete(req.driver.backgroundCheck, { result: req.body.result || "clear" });
+    if (completed.error) return res.status(completed.status).json({ error: completed.error });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.backgroundCheck = completed.check;
+      maybeAdvanceOnboarding(driver);
+      audit(db, { actorId: driver.id, action: "background_check_completed", note: completed.check.status });
+      return {
+        backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck),
+        driver: publicDriver(driver),
+      };
+    });
+    res.json(result);
+  });
+
+  app.post("/webhooks/background-check", (req, res) => {
+    const driverId = String(req.body.driverId || req.body.ref || "");
+    if (!driverId) return res.status(400).json({ error: "Missing driver reference." });
+    const result = update((db) => {
+      const driver = db.drivers.find((item) => item.id === driverId);
+      if (!driver) return { error: "Driver not found.", status: 404 };
+      const applied = backgroundChecks.applyWebhook(driver.backgroundCheck, req.body);
+      if (applied.error) return applied;
+      driver.backgroundCheck = applied.check;
+      maybeAdvanceOnboarding(driver);
+      audit(db, { actorId: "provider", action: "background_check_webhook", targetId: driver.id, note: applied.check.status });
+      // Never persist SSN from provider payloads.
+      return { ok: true, status: applied.check.status };
+    });
+    if (result.error) return res.status(result.status || 400).json({ error: result.error });
+    res.json(result);
+  });
+
   app.post("/driver/onboarding", auth("driver"), (req, res) => {
     const result = update((db) => {
       const driver = fresh(db, req);
-      if (driver.status === "approved") return { driver: publicDriver(driver) };
+      if (driver.status === "approved") return { driver: publicDriver(driver), checklist: onboardingChecklist(driver) };
       driver.name = String(req.body.name || driver.name || "").slice(0, 80) || driver.name;
       driver.firstName = driver.name.split(" ")[0] || "Driver";
       driver.vehicle = ["car", "motorcycle", "bicycle"].includes(req.body.vehicle) ? req.body.vehicle : driver.vehicle;
       driver.trainingComplete = Boolean(req.body.trainingComplete);
       if (driver.vehicle !== "bicycle") {
-        const hasDocs = Boolean(req.body.documentsConfirmed);
-        driver.documents = hasDocs
-          ? [
-              { type: "license", expiresAt: daysFromNow(200), status: "valid" },
-              { type: "registration", expiresAt: daysFromNow(200), status: "valid" },
-              { type: "insurance", expiresAt: daysFromNow(200), status: "valid" },
-            ]
-          : [];
+        const uploads = Array.isArray(req.body.documents) ? req.body.documents : [];
+        const byType = {};
+        for (const item of uploads) {
+          const type = ["license", "registration", "insurance"].includes(item.type) ? item.type : null;
+          if (!type || !item.photoBase64) continue;
+          const stored = storePrivatePhoto(item.photoBase64, `Upload your ${type}.`);
+          if (stored.error) return { error: stored.error, status: 400 };
+          byType[type] = {
+            type,
+            expiresAt: item.expiresAt || daysFromNow(200),
+            status: "in_review",
+            privateId: stored.id,
+            sha256: stored.sha256,
+            uploadedAt: new Date().toISOString(),
+            remindersSent: [],
+          };
+        }
+        const existing = (driver.documents || []).filter((doc) => !byType[doc.type]);
+        driver.documents = [...existing, ...Object.values(byType)];
+        const needed = ["license", "registration", "insurance"];
+        const have = needed.every((type) => (driver.documents || []).some((doc) => doc.type === type && (doc.privateId || doc.status)));
+        if (driver.trainingComplete && !have) {
+          return { error: "Upload license, registration, and insurance photos for this vehicle.", status: 400 };
+        }
+      } else {
+        driver.documents = [];
       }
-      driver.status = driver.trainingComplete ? "in_review" : "action_needed";
+      if (req.body.selfieBase64) {
+        const stored = storePrivatePhoto(req.body.selfieBase64, "Take a profile selfie with the camera.");
+        if (stored.error) return { error: stored.error, status: 400 };
+        driver.profilePhotoId = stored.id;
+        driver.photoPrivateId = stored.id;
+        const license = (driver.documents || []).find((item) => item.type === "license" && item.privateId);
+        const check = identity.verifySelfie({
+          selfieId: stored.id,
+          licenseId: license?.privateId || null,
+          driverId: driver.id,
+        });
+        driver.identityCheck = check;
+        driver.photoRecheck = true;
+      }
+      if (driver.trainingComplete && !driver.profilePhotoId && !req.body.selfieBase64) {
+        return { error: "Take a profile selfie before submitting.", status: 400 };
+      }
+      if (driver.trainingComplete) {
+        const blocked = onboardingBlockReason(driver);
+        if (blocked) {
+          driver.status = "action_needed";
+          return {
+            error: blocked,
+            status: 400,
+            driver: publicDriver(driver),
+            identity: identity.publicCheck(driver.identityCheck),
+            backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck),
+            payout: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+            checklist: onboardingChecklist(driver),
+          };
+        }
+        driver.status = "in_review";
+      } else {
+        driver.status = "action_needed";
+      }
+      syncDriverEntities(db, driver);
       audit(db, { actorId: driver.id, action: "onboarding_saved", status: driver.status });
-      return { driver: publicDriver(driver) };
+      return {
+        driver: publicDriver(driver),
+        identity: identity.publicCheck(driver.identityCheck),
+        backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck),
+        payout: payouts.publicAccount(driver.payoutAccount, driver.pendingPayout),
+        checklist: onboardingChecklist(driver),
+      };
     });
+    if (result.error) {
+      return res.status(result.status).json({
+        error: result.error,
+        driver: result.driver,
+        identity: result.identity,
+        backgroundCheck: result.backgroundCheck,
+        payout: result.payout,
+        checklist: result.checklist,
+      });
+    }
     res.json(result);
   });
 
-  app.get("/driver/safety", auth("driver"), (_req, res) => {
+  app.get("/driver/safety", auth("driver"), (req, res) => {
     res.json({
       actions: ["Call emergency services", "Share this trip with dispatch", "Report an unsafe address", "Report a restaurant problem"],
+      tips: [
+        "Share the trip before a late drop-off.",
+        "Call emergency services first if you are in danger, then tell dispatch.",
+        "Keep at least one emergency contact current.",
+      ],
+      contacts: emergencyContactViews(req.driver),
     });
+  });
+
+  app.post("/driver/safety/contacts", auth("driver"), (req, res) => {
+    const name = String(req.body.name || "").trim().slice(0, 60);
+    const phone = String(req.body.phone || "").replace(/[^\d+]/g, "").slice(0, 20);
+    const relationship = ["family", "friend", "partner", "other"].includes(req.body.relationship)
+      ? req.body.relationship
+      : "other";
+    if (name.length < 2) return res.status(400).json({ error: "Enter a contact name." });
+    if (phone.replace(/\D/g, "").length < 10) return res.status(400).json({ error: "Enter a valid phone number." });
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      driver.emergencyContacts = Array.isArray(driver.emergencyContacts) ? driver.emergencyContacts : [];
+      if (driver.emergencyContacts.length >= 5) {
+        return { error: "You can save up to 5 emergency contacts.", status: 400 };
+      }
+      driver.emergencyContacts.push({
+        id: crypto.randomUUID(),
+        name,
+        phone,
+        relationship,
+      });
+      audit(db, { actorId: driver.id, action: "emergency_contact_added" });
+      return { contacts: emergencyContactViews(driver) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.delete("/driver/safety/contacts/:id", auth("driver"), (req, res) => {
+    const result = update((db) => {
+      const driver = fresh(db, req);
+      const before = Array.isArray(driver.emergencyContacts) ? driver.emergencyContacts.length : 0;
+      driver.emergencyContacts = (driver.emergencyContacts || []).filter((item) => item.id !== req.params.id);
+      if (driver.emergencyContacts.length === before) {
+        return { error: "That contact was not found.", status: 404 };
+      }
+      audit(db, { actorId: driver.id, action: "emergency_contact_removed" });
+      return { contacts: emergencyContactViews(driver) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
   });
 
   app.post("/driver/safety/report", auth("driver"), (req, res) => {
@@ -1026,6 +1669,10 @@ function createApp() {
       driver.sessionVersion += 1;
       driver.bankLast4 = null;
       driver.pendingPayout = null;
+      driver.payoutAccount = null;
+      driver.backgroundCheck = null;
+      driver.emergencyContacts = [];
+      driver.taxProfile = null;
       audit(db, { actorId: driver.id, action: "account_deleted" });
       return { deleted: true };
     });
@@ -1035,15 +1682,16 @@ function createApp() {
 
   app.get("/restaurant/orders", auth("owner", "manager", "counter"), (req, res) => {
     const db = ensure();
+    const baseUrl = publicBaseUrl(req);
     const orders = db.orders
       .filter((item) => item.restaurantId === req.staff.restaurantId)
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-      .map((item) => restaurantOrder(db, item));
+      .map((item) => restaurantOrder(db, item, { baseUrl }));
     res.json({ orders });
   });
 
   app.post("/restaurant/orders", auth("owner", "manager", "counter"), (req, res) => {
-    const result = update((db) => createOrder(db, req.staff, req.body || {}));
+    const result = update((db) => createOrder(db, req.staff, req.body || {}, { baseUrl: publicBaseUrl(req) }));
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.status(201).json(result);
   });
@@ -1052,7 +1700,7 @@ function createApp() {
     const db = ensure();
     const order = ownedOrder(db, req);
     if (!order) return res.status(404).json({ error: "Order not found." });
-    res.json({ order: restaurantOrder(db, order) });
+    res.json({ order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }) });
   });
 
   app.post("/restaurant/orders/:id/request-driver", auth("owner", "manager", "counter"), (req, res) => {
@@ -1065,7 +1713,7 @@ function createApp() {
       order.requestedAt = new Date().toISOString();
       audit(db, { actorId: staff.id, action: "driver_requested", orderId: order.id, restaurantId: staff.restaurantId });
       matchWaiting(db, null);
-      return { order: restaurantOrder(db, order) };
+      return { order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }) };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -1081,7 +1729,7 @@ function createApp() {
       order.kitchenReady = true;
       if (new Date(order.readyAt).getTime() > Date.now()) order.readyAt = new Date().toISOString();
       audit(db, { actorId: req.staff.id, action: "kitchen_ready", orderId: order.id });
-      return { order: restaurantOrder(db, order) };
+      return { order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }) };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -1099,7 +1747,7 @@ function createApp() {
         if (offer.orderId === order.id && offer.status === "pending") offer.status = "cancelled";
       });
       audit(db, { actorId: req.staff.id, action: "order_cancelled", orderId: order.id });
-      return { order: restaurantOrder(db, order) };
+      return { order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }) };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -1114,7 +1762,121 @@ function createApp() {
       if (order.status !== "delivered") return { error: "Rate the driver after delivery.", status: 400 };
       order.rating = stars;
       audit(db, { actorId: req.staff.id, action: "driver_rated", orderId: order.id });
-      return { order: restaurantOrder(db, order) };
+      return { order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.post("/restaurant/orders/:id/send-tracking", auth("owner", "manager", "counter"), (req, res) => {
+    const result = update((db) => {
+      const staff = freshStaff(db, req);
+      const order = ownedOrder(db, req);
+      if (!order) return { error: "Order not found.", status: 404 };
+      if (["cancelled", "returned"].includes(order.status)) {
+        return { error: "This order can no longer send a tracking text.", status: 409 };
+      }
+      const restaurant = restaurantById(db, staff.restaurantId);
+      const trackingUrl = `${publicBaseUrl(req)}/track/${order.trackingToken}`;
+      const custom = String(req.body.message || "").trim();
+      const body =
+        custom.slice(0, 200) ||
+        `Pop-Drivers: Track your delivery from ${restaurant.name}: ${trackingUrl}`;
+      order.trackingSms = order.trackingSms || [];
+      const recent = order.trackingSms.filter((item) => Date.now() - new Date(item.at).getTime() < 60 * 1000);
+      if (recent.length >= 3) return { error: "Please wait a minute before sending another tracking text.", status: 429 };
+      const entry = {
+        id: crypto.randomUUID(),
+        at: new Date().toISOString(),
+        body: body.slice(0, 320),
+        toLast4: String(order.phone || "").replace(/\D/g, "").slice(-4),
+        byStaffId: staff.id,
+        channel: "sms-demo",
+      };
+      order.trackingSms.push(entry);
+      order.trackingSentAt = entry.at;
+      audit(db, { actorId: staff.id, action: "tracking_sms_sent", orderId: order.id, restaurantId: staff.restaurantId });
+      return {
+        order: restaurantOrder(db, order, { baseUrl: publicBaseUrl(req) }),
+        sent: true,
+        message: "Tracking text queued for the customer.",
+        preview: entry.body,
+      };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result);
+  });
+
+  app.get("/restaurant/shifts", auth("owner", "manager"), (req, res) => {
+    const db = ensure();
+    const shifts = (db.shifts || [])
+      .filter((item) => item.restaurantId === req.staff.restaurantId && !item.cancelledAt)
+      .sort((a, b) => new Date(a.start) - new Date(b.start))
+      .map((item) => restaurantShiftView(db, item));
+    res.json({
+      shifts,
+      rules: {
+        silverOpensHoursEarly: 24,
+        goldOpensHoursEarly: 48,
+        note: "Drivers at Silver and above can book. Gold and higher get a 48-hour head start.",
+      },
+    });
+  });
+
+  app.post("/restaurant/shifts", auth("owner", "manager"), (req, res) => {
+    const start = new Date(req.body.start || "").getTime();
+    const end = new Date(req.body.end || "").getTime();
+    const hourlyGuarantee = Number(req.body.hourlyGuarantee);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      return res.status(400).json({ error: "Choose a valid shift start and end time." });
+    }
+    if (end <= start) return res.status(400).json({ error: "Shift end must be after the start." });
+    if (start < Date.now() - 5 * 60 * 1000) {
+      return res.status(400).json({ error: "Shift start must be in the future." });
+    }
+    if (!(hourlyGuarantee >= 10 && hourlyGuarantee <= 80)) {
+      return res.status(400).json({ error: "Hourly guarantee must be between $10 and $80." });
+    }
+    if (end - start > 12 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: "Keep a shift to 12 hours or less." });
+    }
+    const result = update((db) => {
+      const staff = freshStaff(db, req);
+      const shift = {
+        id: `shift_${crypto.randomBytes(6).toString("hex")}`,
+        restaurantId: staff.restaurantId,
+        start: new Date(start).toISOString(),
+        end: new Date(end).toISOString(),
+        hourlyGuarantee: rules.round(hourlyGuarantee),
+        bookedBy: null,
+        booking_opens_at_by_level: rules.bookingOpensAtByLevel(new Date(start).toISOString()),
+        createdBy: staff.id,
+        createdAt: new Date().toISOString(),
+        cancelledAt: null,
+      };
+      db.shifts = db.shifts || [];
+      db.shifts.push(shift);
+      audit(db, { actorId: staff.id, action: "shift_created", shiftId: shift.id, restaurantId: staff.restaurantId });
+      return { shift: restaurantShiftView(db, shift) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.status(201).json(result);
+  });
+
+  app.post("/restaurant/shifts/:id/cancel", auth("owner", "manager"), (req, res) => {
+    const result = update((db) => {
+      const staff = freshStaff(db, req);
+      const shift = (db.shifts || []).find(
+        (item) => item.id === req.params.id && item.restaurantId === staff.restaurantId && !item.cancelledAt
+      );
+      if (!shift) return { error: "Shift not found.", status: 404 };
+      if (new Date(shift.start).getTime() <= Date.now()) {
+        return { error: "This shift has already started.", status: 409 };
+      }
+      shift.cancelledAt = new Date().toISOString();
+      shift.bookedBy = null;
+      audit(db, { actorId: staff.id, action: "shift_cancelled_by_restaurant", shiftId: shift.id, restaurantId: staff.restaurantId });
+      return { shift: restaurantShiftView(db, shift), cancelled: true };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
@@ -1231,6 +1993,38 @@ function createApp() {
       audit(db, { actorId: req.staff.id, action: "pos_connected", provider });
       return { posConnected: true, posProvider: provider };
     });
+    res.json(result);
+  });
+
+  app.get("/restaurant/settings", auth("owner", "manager", "counter"), (req, res) => {
+    const db = ensure();
+    const restaurant = restaurantById(db, req.staff.restaurantId);
+    if (!restaurant) return res.status(404).json({ error: "Restaurant not found." });
+    res.json({
+      settings: restaurantSettingsView(restaurant),
+      canEdit: req.staff.role === "owner" || req.staff.role === "manager",
+      masking: {
+        twilioConfigured: maskedCalls.twilioConfigured(),
+        proxyDisplay: maskedCalls.formatDisplay(maskedCalls.PROXY_NUMBER),
+      },
+    });
+  });
+
+  app.put("/restaurant/settings", auth("owner", "manager"), (req, res) => {
+    const phone = normalizePhone(req.body.phone);
+    if (!phone) return res.status(400).json({ error: "Enter a valid business phone number." });
+    const result = update((db) => {
+      const restaurant = restaurantById(db, req.staff.restaurantId);
+      if (!restaurant) return { error: "Restaurant not found.", status: 404 };
+      restaurant.phone = phone;
+      if (req.body.address !== undefined) {
+        const address = String(req.body.address || "").trim().slice(0, 160);
+        if (address) restaurant.address = address;
+      }
+      audit(db, { actorId: req.staff.id, action: "restaurant_settings_updated", restaurantId: restaurant.id, phoneLast4: phone.slice(-4) });
+      return { settings: restaurantSettingsView(restaurant) };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result);
   });
 
@@ -1450,6 +2244,9 @@ function createApp() {
         if (!driver || driver.sessionVersion !== payload.sv) {
           return res.status(401).json({ error: "This phone was signed out." });
         }
+        if (payload.did && driver.deviceId && payload.did !== driver.deviceId) {
+          return res.status(401).json({ error: "This phone was signed out." });
+        }
         req.user = payload;
         req.driver = driver;
       } else if (payload.role === "admin") {
@@ -1477,7 +2274,7 @@ function signToken(payload) {
 }
 
 function driverToken(driver) {
-  return { sub: driver.id, role: "driver", sv: driver.sessionVersion };
+  return { sub: driver.id, role: "driver", sv: driver.sessionVersion, did: driver.deviceId || null };
 }
 
 function staffToken(person) {
@@ -1493,9 +2290,7 @@ function freshStaff(db, req) {
 }
 
 function normalizePhone(value) {
-  const digits = String(value || "").replace(/[^\d+]/g, "");
-  if (digits.replace(/\D/g, "").length < 10) return "";
-  return digits.startsWith("+") ? digits : `+${digits}`;
+  return maskedCalls.toE164(value);
 }
 
 function restaurantPasswordError(password) {
@@ -1543,12 +2338,60 @@ function newDriver(phone) {
     cashoutsThisWeek: 0,
     bankLast4: null,
     pendingPayout: null,
+    payoutAccount: null,
+    backgroundCheck: null,
+    emergencyContacts: [],
+    taxProfile: null,
     photoRecheck: false,
+    identityCheck: null,
     preferences: { maxDistance: 8, alcoholOk: true, largeOk: true, zones: [] },
     documents: [],
     trainingComplete: false,
     location: { lat: 37.7749, lng: -122.4194 },
   };
+}
+
+function payoutReady(driver) {
+  return driver.payoutAccount?.status === "verified" || Boolean(driver.bankLast4);
+}
+
+function onboardingChecklist(driver) {
+  return {
+    selfie: Boolean(driver.profilePhotoId || driver.photoPrivateId),
+    identity: identity.allowsReview(driver.identityCheck),
+    documents: driver.vehicle === "bicycle" || ["license", "registration", "insurance"].every((type) =>
+      (driver.documents || []).some((doc) => doc.type === type && (doc.privateId || doc.status))
+    ),
+    backgroundCheck: backgroundChecks.allowsReview(driver.backgroundCheck),
+    payout: payoutReady(driver),
+    training: Boolean(driver.trainingComplete),
+  };
+}
+
+function onboardingBlockReason(driver) {
+  if (!identity.allowsReview(driver.identityCheck)) {
+    return driver.identityCheck?.note || "Selfie ID check did not match. Retake the selfie.";
+  }
+  if (!backgroundChecks.allowsReview(driver.backgroundCheck)) {
+    return "Finish the background check on the provider site. Pop-Drivers never stores a Social Security number.";
+  }
+  if (!payoutReady(driver)) {
+    return "Set up your payout account before submitting for review.";
+  }
+  return null;
+}
+
+function maybeAdvanceOnboarding(driver) {
+  if (driver.status === "approved" || driver.status === "deleted") return;
+  if (!driver.trainingComplete) {
+    driver.status = "action_needed";
+    return;
+  }
+  if (onboardingBlockReason(driver)) {
+    driver.status = "action_needed";
+    return;
+  }
+  driver.status = "in_review";
 }
 
 function publicDriver(driver) {
@@ -1566,9 +2409,27 @@ function publicDriver(driver) {
     vehicle: driver.vehicle,
     bankLast4: driver.bankLast4,
     pendingPayout: driver.pendingPayout,
+    payoutStatus: driver.payoutAccount?.status || (driver.bankLast4 ? "verified" : "not_started"),
+    taxStatus: driver.taxProfile?.w9?.status || "missing",
     photoRecheck: driver.photoRecheck,
+    identityStatus: driver.identityCheck?.status || "missing",
+    identity: identity.publicCheck(driver.identityCheck),
+    backgroundStatus: driver.backgroundCheck?.status || "not_started",
+    backgroundCheck: backgroundChecks.publicCheck(driver.backgroundCheck),
     trainingComplete: driver.trainingComplete,
+    checklist: onboardingChecklist(driver),
   };
+}
+
+function emergencyContactViews(driver) {
+  return (driver.emergencyContacts || []).map((item) => ({
+    id: item.id,
+    name: item.name,
+    phone: item.phone,
+    phoneDisplay: maskedCalls.formatDisplay(item.phone),
+    relationship: item.relationship || "other",
+    dial: `tel:${String(item.phone || "").replace(/[^\d+]/g, "")}`,
+  }));
 }
 
 function publicStaff(person, db) {
@@ -1579,8 +2440,23 @@ function publicStaff(person, db) {
     role: person.role,
     restaurantId: person.restaurantId,
     restaurantName: restaurant.name,
+    restaurantPhone: restaurant.phone || "",
+    restaurantPhoneLast4: String(restaurant.phone || "").replace(/\D/g, "").slice(-4),
     posConnected: restaurant.posConnected,
     posProvider: restaurant.posProvider,
+  };
+}
+
+function restaurantSettingsView(restaurant) {
+  const phone = restaurant.phone || "";
+  return {
+    name: restaurant.name,
+    address: restaurant.address || "",
+    phone,
+    phoneDisplay: phone ? maskedCalls.formatDisplay(phone) : "",
+    phoneLast4: String(phone).replace(/\D/g, "").slice(-4),
+    posConnected: Boolean(restaurant.posConnected),
+    posProvider: restaurant.posProvider || null,
   };
 }
 
@@ -1830,7 +2706,7 @@ function driverView(db, order, active, driver) {
     bags: order.bags,
     alcohol: order.alcohol,
     large: order.large,
-    readyAt: order.readyAt,
+    readyAt: order.readyAt || null,
     kitchenReady: Boolean(order.kitchenReady),
     distanceMiles: order.distanceMiles,
     estimatedMinutes: rules.estimateMinutes(order.distanceMiles),
@@ -1838,7 +2714,22 @@ function driverView(db, order, active, driver) {
     kitchenLate: Boolean(order.kitchenLate),
     notes: revealed ? order.notes : undefined,
     customerFirstName: revealed ? order.customerName.split(" ")[0] : undefined,
-    pinRequired: Boolean(order.alcohol),
+    ...(active && order.status === "at_pickup" ? pickupDetails(order) : {}),
+    pinRequired: needsDeliveryPin(order),
+    pinReason: pinReason(order),
+    waitPayStartsAt: order.readyAt
+      ? new Date(new Date(order.readyAt).getTime() + 10 * 60 * 1000).toISOString()
+      : null,
+    waitPayActive: Boolean(order.readyAt) && Date.now() >= new Date(order.readyAt).getTime() + 10 * 60 * 1000,
+    waitingSince: order.waitingSince || null,
+    waitEndsAt: order.waitingSince
+      ? new Date(new Date(order.waitingSince).getTime() + unreachableWaitMs()).toISOString()
+      : null,
+    waitMinutes: unreachableWaitMinutes(),
+    dispatchNotified: Boolean(order.dispatchNotified),
+    canReturn: order.status === "waiting_customer"
+      && Boolean(order.dispatchNotified)
+      && Date.now() - new Date(order.waitingSince || 0).getTime() >= unreachableWaitMs(),
   };
   if (["delivered", "returned", "cancelled"].includes(order.status)) {
     delete view.notes;
@@ -1847,6 +2738,123 @@ function driverView(db, order, active, driver) {
     view.area = "Hidden";
   }
   return view;
+}
+
+function unreachableWaitMs() {
+  return DEMO ? 30 * 1000 : 8 * 60 * 1000;
+}
+
+function unreachableWaitMinutes() {
+  return DEMO ? 0.5 : 8;
+}
+
+function needsDeliveryPin(order) {
+  if (!order) return false;
+  if (order.alcohol || order.large) return true;
+  const tip = Number(order.tip || order.pay?.tip || 0);
+  const total = Number(order.pay?.driverTotal || 0);
+  return tip >= 15 || total >= 40;
+}
+
+function pinReason(order) {
+  if (!needsDeliveryPin(order)) return null;
+  if (order.alcohol) return "alcohol";
+  if (order.large) return "high_value";
+  return "high_value";
+}
+
+function bindDriverDevice(db, driver, deviceId, switched) {
+  driver.deviceId = deviceId;
+  driver.sessionVersion = Number(driver.sessionVersion || 0) + 1;
+  driver.devices = Array.isArray(driver.devices) ? driver.devices : [];
+  const existing = driver.devices.find((item) => item.deviceId === deviceId);
+  const now = new Date().toISOString();
+  if (existing) {
+    existing.lastSeenAt = now;
+  } else {
+    driver.devices.push({
+      deviceId,
+      label: String(deviceId).startsWith("dev_ios") ? "iPhone" : String(deviceId).startsWith("dev_android") ? "Android" : "Phone",
+      lastSeenAt: now,
+      addedAt: now,
+    });
+  }
+  driver.devices = driver.devices.slice(-8);
+  if (switched) {
+    audit(db, { actorId: driver.id, action: "driver_new_device", deviceId });
+    db.inbox = db.inbox || [];
+    db.inbox.push({
+      id: crypto.randomUUID(),
+      driverId: driver.id,
+      title: "New phone signed in",
+      body: "Another phone signed in to your Pop-Drivers account. If that was not you, open Account and sign out everywhere.",
+      at: now,
+    });
+  }
+  syncDriverEntities(db, driver);
+}
+
+function lastDriverLocation(driver) {
+  const history = driver.locationHistory || [];
+  if (history.length) return history[history.length - 1];
+  if (driver.location && Number.isFinite(driver.location.lat)) {
+    return { ...driver.location, at: driver.locationAt || null };
+  }
+  return null;
+}
+
+function rememberDriverLocation(driver, here) {
+  if (!here || !Number.isFinite(here.lat) || !Number.isFinite(here.lng)) return;
+  driver.location = { lat: here.lat, lng: here.lng };
+  driver.locationAt = new Date().toISOString();
+  driver.locationHistory = Array.isArray(driver.locationHistory) ? driver.locationHistory : [];
+  driver.locationHistory.push({ lat: here.lat, lng: here.lng, at: driver.locationAt });
+  driver.locationHistory = driver.locationHistory.slice(-20);
+}
+
+function syncDriverEntities(db, driver) {
+  if (!driver) return;
+  db.driverLevels = db.driverLevels || [];
+  let level = db.driverLevels.find((item) => item.driver_id === driver.id);
+  if (!level) {
+    level = { driver_id: driver.id };
+    db.driverLevels.push(level);
+  }
+  level.level = driver.level;
+  level.lifetime_completed = driver.lifetimeCompleted;
+  level.level_reached_at = driver.levelReachedAt || null;
+  level.quality_status = driver.qualityStatus || "ok";
+  level.at_risk_since = driver.atRiskSince || null;
+  level.paused = Boolean(driver.paused);
+
+  db.deliveryPreferences = db.deliveryPreferences || [];
+  let prefs = db.deliveryPreferences.find((item) => item.driver_id === driver.id);
+  if (!prefs) {
+    prefs = { driver_id: driver.id };
+    db.deliveryPreferences.push(prefs);
+  }
+  const source = driver.preferences || {};
+  prefs.max_distance = source.maxDistance;
+  prefs.vehicle_id = driver.vehicle;
+  prefs.alcohol_ok = Boolean(source.alcoholOk);
+  prefs.large_orders_ok = Boolean(source.largeOk);
+  prefs.zones = Array.isArray(source.zones) ? source.zones : [];
+  prefs.favorites = Array.isArray(source.favorites) ? source.favorites : [];
+}
+
+function payoutHistory(db, driverId) {
+  return (db.payoutEvents || [])
+    .filter((item) => item.driverId === driverId)
+    .sort((a, b) => new Date(b.at) - new Date(a.at))
+    .slice(0, 40)
+    .map((item) => ({
+      id: item.id,
+      type: item.type,
+      amount: item.amount,
+      fee: item.fee || 0,
+      bankLast4: item.bankLast4 || null,
+      at: item.at,
+    }));
 }
 
 function chatFor(db, driverId) {
@@ -1925,6 +2933,42 @@ function orderCode(id) {
   return String(id || "").replace(/-/g, "").slice(-5).toUpperCase();
 }
 
+function ticketCode(id) {
+  const raw = String(id || "");
+  const piece = raw.includes("_") ? raw.split("_").filter(Boolean).pop() : raw.replace(/-/g, "");
+  const clean = String(piece || raw).replace(/[^a-zA-Z0-9]/g, "");
+  return (clean.length > 5 ? clean.slice(-5) : clean).toUpperCase();
+}
+
+function customerLabel(name) {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length < 2) return parts[0] || "Guest";
+  return `${parts[0]} ${parts[1].slice(0, 1).toUpperCase()}.`;
+}
+
+function ensurePickupPin(order) {
+  if (order && /^\d{4}$/.test(String(order.pickupPin || ""))) return String(order.pickupPin);
+  let hash = 2166136261;
+  const raw = `pickup:${order.id}`;
+  for (let index = 0; index < raw.length; index += 1) {
+    hash ^= raw.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  const pin = String(1000 + ((hash >>> 0) % 9000));
+  order.pickupPin = pin;
+  return pin;
+}
+
+function pickupDetails(order) {
+  return {
+    pickupPin: ensurePickupPin(order),
+    orderCode: ticketCode(order.id),
+    customerLabel: customerLabel(order.customerName),
+    items: cleanItems(order.items || []),
+    utensils: Boolean(order.utensils),
+  };
+}
+
 function csvCell(value) {
   const text = String(value ?? "");
   if (/[",\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
@@ -1946,11 +2990,11 @@ function cleanItems(items) {
   })).filter((item) => item.name);
 }
 
-function createOrder(db, actor, body) {
+function createOrder(db, actor, body, opts = {}) {
   const address = String(body.address || "").trim();
   const customerName = String(body.customerName || "").trim();
-  const phone = String(body.phone || "").replace(/\D/g, "");
-  if (customerName.length < 2 || address.length < 5 || phone.length < 10) {
+  const phone = normalizePhone(body.phone) || String(body.phone || "").replace(/\D/g, "");
+  if (customerName.length < 2 || address.length < 5 || String(phone).replace(/\D/g, "").length < 10) {
     return { error: "Customer name, phone, and address are required.", status: 400 };
   }
   const restaurant = restaurantById(db, actor.restaurantId);
@@ -1981,6 +3025,7 @@ function createOrder(db, actor, body) {
     payType: ["cash", "card", "online"].includes(body.payType) ? body.payType : "online",
     utensils: Boolean(body.utensils),
     items: cleanItems(body.items),
+    pickupPin: String(crypto.randomInt(1000, 9999)),
     kitchenReady: false,
     readyAt: body.readyAt || new Date(Date.now() + readyMinutes * 60 * 1000).toISOString(),
     distanceMiles,
@@ -1989,8 +3034,10 @@ function createOrder(db, actor, body) {
     driverId: null,
     pay,
     proof: null,
-    pin: alcohol ? String(crypto.randomInt(1000, 9999)) : null,
+    pin: needsDeliveryPin({ alcohol, large, tip, pay }) ? String(crypto.randomInt(1000, 9999)) : null,
     trackingToken: crypto.randomBytes(24).toString("hex"),
+    trackingSentAt: null,
+    trackingSms: [],
     createdAt: new Date().toISOString(),
     requestedAt: null,
     restaurantLocation: restaurant.location,
@@ -2003,15 +3050,29 @@ function createOrder(db, actor, body) {
   };
   db.orders.push(order);
   audit(db, { actorId: actor.id, action: "order_created", orderId: order.id, restaurantId: restaurant.id });
-  return { order: restaurantOrder(db, order) };
+  return { order: restaurantOrder(db, order, opts) };
 }
 
 function ownedOrder(db, req) {
   return db.orders.find((item) => item.id === req.params.id && item.restaurantId === req.staff.restaurantId);
 }
 
-function restaurantOrder(db, order) {
+function publicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/$/, "");
+  if (configured) return configured;
+  if (req) {
+    const host = req.get("x-forwarded-host") || req.get("host");
+    const proto = req.get("x-forwarded-proto") || req.protocol || "http";
+    if (host) return `${proto}://${host}`;
+  }
+  return "https://uber-li65.onrender.com";
+}
+
+function restaurantOrder(db, order, opts = {}) {
   const driver = db.drivers.find((item) => item.id === order.driverId);
+  const base = String(opts.baseUrl || publicBaseUrl()).replace(/\/$/, "");
+  const trackingPath = `/track/${order.trackingToken}`;
+  const sms = Array.isArray(order.trackingSms) ? order.trackingSms : [];
   return {
     id: order.id,
     status: order.status,
@@ -2022,6 +3083,7 @@ function restaurantOrder(db, order) {
     notes: order.notes,
     bags: order.bags,
     items: order.items || [],
+    pickupPin: ensurePickupPin(order),
     utensils: Boolean(order.utensils),
     kitchenReady: Boolean(order.kitchenReady),
     alcohol: order.alcohol,
@@ -2032,7 +3094,17 @@ function restaurantOrder(db, order) {
     distanceMiles: order.distanceMiles,
     pay: order.pay,
     pin: order.pin,
-    trackingPath: `/track/${order.trackingToken}`,
+    trackingPath,
+    trackingUrl: `${base}${trackingPath}`,
+    trackingSentAt: order.trackingSentAt || null,
+    trackingSmsCount: sms.length,
+    trackingSms: sms.slice(-5).map((item) => ({
+      id: item.id,
+      at: item.at,
+      body: item.body,
+      toLast4: item.toLast4 || null,
+    })),
+    customerThumb: order.customerThumb || null,
     driverFirstName: driver ? driver.firstName : null,
     rating: order.rating,
     source: order.source || "app",
@@ -2040,21 +3112,58 @@ function restaurantOrder(db, order) {
   };
 }
 
-function shiftView(shift, driver, db) {
-  const lead = rules.shiftLeadHours(driver.level);
-  const opens = new Date(new Date(shift.start).getTime() - lead * 60 * 60 * 1000);
-  const restaurant = restaurantById(db, shift.restaurantId);
+function restaurantShiftView(db, shift) {
+  const row = ensureShiftBookingWindows(shift);
+  const driver = row.bookedBy ? db.drivers.find((item) => item.id === row.bookedBy) : null;
+  const startMs = new Date(row.start).getTime();
+  const endMs = new Date(row.end).getTime();
+  const now = Date.now();
+  let status = "open";
+  if (row.cancelledAt) status = "cancelled";
+  else if (row.bookedBy) status = "booked";
+  else if (endMs <= now) status = "ended";
+  else if (startMs <= now) status = "in_progress";
   return {
-    id: shift.id,
+    id: row.id,
+    start: row.start,
+    end: row.end,
+    hourlyGuarantee: row.hourlyGuarantee,
+    status,
+    booked: Boolean(row.bookedBy),
+    bookedDriverName: driver ? `${driver.firstName || ""} ${String(driver.lastName || "").slice(0, 1)}.`.trim() : null,
+    booking_opens_at_by_level: row.booking_opens_at_by_level,
+    canCancel: !row.cancelledAt && startMs > now,
+    cancelledAt: row.cancelledAt || null,
+  };
+}
+
+function ensureShiftBookingWindows(shift) {
+  if (!shift) return null;
+  const next = rules.bookingOpensAtByLevel(shift.start);
+  const current = shift.booking_opens_at_by_level;
+  if (!current || current.gold !== next.gold || current.silver !== next.silver) {
+    shift.booking_opens_at_by_level = next;
+  }
+  return shift;
+}
+
+function shiftView(shift, driver, db) {
+  const row = ensureShiftBookingWindows(shift);
+  const lead = rules.shiftLeadHours(driver.level);
+  const opensAt = row.booking_opens_at_by_level?.[driver.level] || null;
+  const restaurant = restaurantById(db, row.restaurantId);
+  return {
+    id: row.id,
     restaurantName: restaurant.name,
-    start: shift.start,
-    end: shift.end,
-    hourlyGuarantee: shift.hourlyGuarantee,
-    bookedByMe: shift.bookedBy === driver.id,
-    booked: Boolean(shift.bookedBy),
-    open: lead > 0 && Date.now() >= opens.getTime() && !shift.bookedBy,
-    opensAt: lead ? opens.toISOString() : null,
+    start: row.start,
+    end: row.end,
+    hourlyGuarantee: row.hourlyGuarantee,
+    bookedByMe: row.bookedBy === driver.id,
+    booked: Boolean(row.bookedBy),
+    open: Boolean(opensAt) && Date.now() >= new Date(opensAt).getTime() && !row.bookedBy,
+    opensAt,
     leadHours: lead,
+    booking_opens_at_by_level: row.booking_opens_at_by_level,
   };
 }
 
@@ -2131,63 +3240,14 @@ function qualityLines(db, driver, now = Date.now()) {
   return { ratings, latePickups };
 }
 
-function applyMonthlyReview(db, now = new Date()) {
-  if (!rules.isMonthlyReviewDay(now)) return { ran: false, reason: "Quality is reviewed on the 1st of each month." };
-  const period = now.toISOString().slice(0, 7);
-  if (db.lastQualityReview === period) return { ran: false, reason: "This month was already reviewed.", period };
-  let changes = 0;
-  for (const driver of db.drivers) {
-    const next = rules.standing(driver, db.orders, now.getTime());
-    driver.level = next.level;
-    driver.atRiskSince = next.atRiskSince;
-    driver.paused = next.paused;
-    driver.pausedAt = next.pausedAt;
-    driver.qualityStatus = next.quality.status;
-    driver.ratingAvg = next.quality.ratingCount ? next.quality.ratingAvg : driver.ratingAvg;
-    driver.ratingCount = next.quality.ratingCount || driver.ratingCount;
-    driver.onTimePct = next.quality.onTimePct;
-    driver.cancelPct = next.quality.cancelPct;
-    if (!db.qualitySnapshots.some((item) => item.driverId === driver.id && item.period === period)) {
-      db.qualitySnapshots.push({ driverId: driver.id, period, ...next.quality, at: now.toISOString() });
-    }
-    if (next.event) {
-      changes += 1;
-      db.levelEvents.push({
-        id: crypto.randomUUID(),
-        driverId: driver.id,
-        from: next.event.from,
-        to: next.event.to,
-        reason: next.event.reason,
-        actorId: "server",
-        note: next.event.note,
-        at: now.toISOString(),
-      });
-      db.inbox.push({
-        id: crypto.randomUUID(),
-        driverId: driver.id,
-        title: "Level review",
-        body: next.event.note,
-        at: now.toISOString(),
-      });
-    }
-  }
-  db.lastQualityReview = period;
-  return { ran: true, period, changes };
-}
-
 if (require.main === module) {
   const port = Number(process.env.PORT || 4000);
   const app = createApp();
-  const review = () => {
-    try {
-      update((db) => applyMonthlyReview(db, new Date()));
-    } catch (error) {
-      console.error(error);
-    }
-  };
-  review();
-  const timer = setInterval(review, 60 * 60 * 1000);
-  if (timer.unref) timer.unref();
+  if (process.env.ENABLE_JOBS !== "false") {
+    const started = jobs.startSchedulers({ update, syncDriverEntities });
+    app.locals.jobsStarted = true;
+    console.log(`Pop-Drivers jobs scheduler every ${started.intervalMs}ms`);
+  }
   app.listen(port, () => {
     console.log(`Pop-Drivers API listening on http://localhost:${port}`);
   });

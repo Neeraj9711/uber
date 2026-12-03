@@ -1,7 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcryptjs");
-const { levelFor, quoteDelivery } = require("./rules");
+const { levelFor, quoteDelivery, bookingOpensAtByLevel } = require("./rules");
 
 const DEFAULT_PATH = path.join(__dirname, "..", "data", "db.json");
 
@@ -49,7 +49,7 @@ function seed() {
     restaurants: [
       {
         id: "rest_papas",
-        name: "Papa's Pizza",
+        name: "Domino's Pizza",
         zone: "mission",
         location: papas,
         address: "100 Market Street, San Francisco",
@@ -112,6 +112,36 @@ function seed() {
         cashoutsThisWeek: 0,
         bankLast4: "4242",
         pendingPayout: null,
+        payoutAccount: {
+          provider: "pop_demo",
+          accountId: "acct_demo_raj",
+          status: "verified",
+          bankLast4: "4242",
+          bankName: "Demo Checking",
+          routingLast4: "0021",
+          legalName: "Neeraj",
+          onboardingUrl: null,
+          tokenHash: "seed",
+          verifiedAt: daysFromNow(-30),
+          updatedAt: daysFromNow(-30),
+        },
+        emergencyContacts: [
+          { id: "ec_raj_1", name: "Alex Rivera", phone: "+15555550111", relationship: "family" },
+        ],
+        taxProfile: {
+          w9: {
+            status: "accepted",
+            legalName: "Neeraj",
+            tinLast4: "6789",
+            entityType: "individual",
+            addressLine: "100 Market St",
+            city: "San Francisco",
+            state: "CA",
+            postalCode: "94105",
+            certifiedAt: daysFromNow(-40),
+          },
+          forms: [],
+        },
         photoRecheck: false,
         preferences: {
           maxDistance: 8,
@@ -121,10 +151,28 @@ function seed() {
           favorites: [],
         },
         documents: [
-          { type: "license", expiresAt: daysFromNow(40), status: "valid" },
-          { type: "registration", expiresAt: daysFromNow(80), status: "valid" },
-          { type: "insurance", expiresAt: daysFromNow(20), status: "valid" },
+          { type: "license", expiresAt: daysFromNow(40), status: "valid", remindersSent: [] },
+          { type: "registration", expiresAt: daysFromNow(80), status: "valid", remindersSent: [] },
+          { type: "insurance", expiresAt: daysFromNow(20), status: "valid", remindersSent: [] },
         ],
+        identityCheck: {
+          status: "matched",
+          provider: "pop_demo",
+          matchScore: 1,
+          sessionId: "id_demo_seed",
+          verificationUrl: null,
+          checkedAt: daysFromNow(-30),
+          note: "Selfie matched the ID photo on file.",
+        },
+        backgroundCheck: {
+          status: "clear",
+          provider: "pop_demo",
+          sessionId: "bg_demo_seed",
+          invitationUrl: null,
+          startedAt: daysFromNow(-35),
+          completedAt: daysFromNow(-34),
+          note: "Background check cleared. Pop-Drivers never stored an SSN.",
+        },
         trainingComplete: true,
         location: papas,
       },
@@ -152,6 +200,9 @@ function seed() {
         cashoutsThisWeek: 0,
         bankLast4: null,
         pendingPayout: null,
+        payoutAccount: null,
+        emergencyContacts: [],
+        taxProfile: null,
         photoRecheck: false,
         preferences: { maxDistance: 5, alcoholOk: false, largeOk: false, zones: [] },
         documents: [],
@@ -231,6 +282,7 @@ function seed() {
         end: hoursFromNow(34),
         hourlyGuarantee: 22,
         bookedBy: null,
+        booking_opens_at_by_level: bookingOpensAtByLevel(hoursFromNow(30)),
       },
       {
         id: "shift_later",
@@ -239,8 +291,11 @@ function seed() {
         end: hoursFromNow(40),
         hourlyGuarantee: 22,
         bookedBy: null,
+        booking_opens_at_by_level: bookingOpensAtByLevel(hoursFromNow(36)),
       },
     ],
+    driverLevels: [],
+    deliveryPreferences: [],
     inbox: [
       {
         id: "msg_1",
@@ -274,6 +329,27 @@ function seed() {
     pinTickets: [],
     nonces: [],
     disputes: [],
+    callSessions: [],
+    payoutEvents: [
+      {
+        id: "pay_week_1",
+        driverId: "drv_raj",
+        type: "thursday_payout",
+        amount: 186.4,
+        fee: 0,
+        bankLast4: "4242",
+        at: daysFromNow(-5),
+      },
+      {
+        id: "pay_cash_1",
+        driverId: "drv_raj",
+        type: "instant_cashout",
+        amount: 42.1,
+        fee: 0.99,
+        bankLast4: "4242",
+        at: daysFromNow(-2),
+      },
+    ],
   };
 
   save(db);
@@ -335,6 +411,44 @@ function ensure() {
   if (!Array.isArray(db.paymentIssues)) {
     db.paymentIssues = [];
     changed = true;
+  }
+  if (!Array.isArray(db.callSessions)) {
+    db.callSessions = [];
+    changed = true;
+  }
+  if (!Array.isArray(db.payoutEvents)) {
+    db.payoutEvents = [];
+    changed = true;
+  }
+  if (!Array.isArray(db.driverLevels)) {
+    db.driverLevels = [];
+    changed = true;
+  }
+  if (!Array.isArray(db.deliveryPreferences)) {
+    db.deliveryPreferences = [];
+    changed = true;
+  }
+  for (const shift of db.shifts || []) {
+    if (!shift.booking_opens_at_by_level) {
+      shift.booking_opens_at_by_level = bookingOpensAtByLevel(shift.start);
+      changed = true;
+    }
+  }
+  for (const driver of db.drivers || []) {
+    if (!Array.isArray(driver.devices)) {
+      driver.devices = [];
+      changed = true;
+    }
+    if (!Array.isArray(driver.locationHistory)) {
+      driver.locationHistory = [];
+      changed = true;
+    }
+  }
+  for (const restaurant of db.restaurants || []) {
+    if (typeof restaurant.phone !== "string") {
+      restaurant.phone = "";
+      changed = true;
+    }
   }
   if (changed) save(db);
   return db;

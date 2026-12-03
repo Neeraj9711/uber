@@ -24,16 +24,17 @@ function reencode(buffer) {
   return Buffer.from(encoded.data);
 }
 
-function storePrivatePhoto(base64) {
+function storePrivatePhoto(base64, failure) {
+  const message = failure || "Take a door photo with the camera.";
   const original = decodeBase64(base64);
   if (!original || !original.length || original.length > 4000000) {
-    return { error: "Take a door photo with the camera." };
+    return { error: message };
   }
   let clean;
   try {
     clean = reencode(original);
   } catch {
-    return { error: "Take a door photo with the camera." };
+    return { error: message };
   }
   const id = crypto.randomUUID();
   const dir = privateDir();
@@ -46,4 +47,11 @@ function storePrivatePhoto(base64) {
   };
 }
 
-module.exports = { storePrivatePhoto, reencode, privateDir };
+function readPrivatePhoto(id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ""))) return null;
+  const file = path.join(privateDir(), `${id}.jpg`);
+  if (!fs.existsSync(file)) return null;
+  return fs.readFileSync(file);
+}
+
+module.exports = { storePrivatePhoto, readPrivatePhoto, reencode, privateDir };

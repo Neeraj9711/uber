@@ -143,6 +143,42 @@ function deviceProblem(body) {
   return "";
 }
 
+function locationJumpProblem(previous, next, nowMs = Date.now()) {
+  if (!previous || !next) return "";
+  if (!Number.isFinite(previous.lat) || !Number.isFinite(previous.lng)) return "";
+  if (!Number.isFinite(next.lat) || !Number.isFinite(next.lng)) return "";
+  const elapsedMs = Math.max(0, nowMs - new Date(previous.at || 0).getTime());
+  const elapsedHours = elapsedMs / 3600000;
+  const miles = haversineMiles(previous, next);
+  if (miles > 40 && elapsedMs < 2 * 60 * 1000) {
+    return "That location jump looks impossible. Try again from your real position.";
+  }
+  if (elapsedHours > 0) {
+    const mph = miles / Math.max(elapsedHours, 1 / 3600);
+    if (mph > 120 && miles > 5) {
+      return "That location jump looks impossible. Try again from your real position.";
+    }
+  }
+  return "";
+}
+
+function bookingOpensAtByLevel(startIso) {
+  const start = new Date(startIso).getTime();
+  if (!Number.isFinite(start)) {
+    return { starter: null, bronze: null, silver: null, gold: null, platinum: null, diamond: null };
+  }
+  const silver = new Date(start - 24 * 60 * 60 * 1000).toISOString();
+  const gold = new Date(start - 48 * 60 * 60 * 1000).toISOString();
+  return {
+    starter: null,
+    bronze: null,
+    silver,
+    gold,
+    platinum: gold,
+    diamond: gold,
+  };
+}
+
 const DAY = 24 * 60 * 60 * 1000;
 const LEVEL_ORDER = ["starter", "bronze", "silver", "gold", "platinum", "diamond"];
 
@@ -273,6 +309,8 @@ module.exports = {
   levelBonus,
   mentorBonus,
   deviceProblem,
+  locationJumpProblem,
+  bookingOpensAtByLevel,
   reviewQuality,
   isMonthlyReviewDay,
   standing,
